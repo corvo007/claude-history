@@ -1,13 +1,15 @@
 [project]
 name = "claude-history"
 version = "0.1.0"
-description = "Clean and structure Claude Code conversation history"
+description = "Unified local search for Claude Code and Codex conversation history"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "fastembed>=0.8.0",
     "fastmcp>=3.2.4",
     "sqlite-vec>=0.1.9",
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
 ]
 
 [project.optional-dependencies]

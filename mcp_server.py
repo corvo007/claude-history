@@ -1,4 +1,4 @@
-"""MCP server for Claude Code conversation history search.
+"""MCP server for unified Claude Code and Codex conversation history search.
 
 Replaces episodic-memory with a lightweight server backed by history.db.
 Exposes search, read, and list tools over stdio.
@@ -6,18 +6,30 @@ Auto-indexes new conversations on startup.
 """
 
 import logging
+import json
 import os
 import sqlite3
 import struct
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import numpy as np
 from fastmcp import FastMCP
+from search import format_tool_overview, has_complete_vectors, unified_search
 
 logger = logging.getLogger("claude-history")
+_log_file = Path(__file__).parent / "mcp_server.log"
+logging.basicConfig(
+    level=logging.INFO,
+    format=f"%(asctime)s %(levelname)s [mcp:{os.getpid()}] %(message)s",
+    handlers=[
+        logging.FileHandler(_log_file, encoding="utf-8"),
+        logging.StreamHandler(sys.stderr),
+    ],
+)
 
 # ---------------------------------------------------------------------------
 # Config
@@ -31,10 +43,23 @@ DB_PATH = os.environ.get(
 mcp = FastMCP(
     "claude-history",
     instructions=(
-        "Search and read the user's past Claude Code conversations. "
+        "Search and read the user's past Claude Code and Codex conversations. "
         "Use 'search' to find relevant past discussions by topic. "
         "Use 'read' to read the full conversation of a specific session. "
-        "Use 'list_sessions' to browse available sessions."
+        "Use 'list_sessions' to browse available sessions.\n\n"
+        "WHEN TO SEARCH:\n"
+        "- Before making technology choices, architecture decisions, or design trade-offs — "
+        "the user may have already evaluated and rejected an option in a prior session\n"
+        "- When the user references past work ('we discussed', 'last time', 'before', "
+        "'之前', '上次', '我们讨论过')\n"
+        "- When starting a feature or investigation that may have prior context\n"
+        "- When encountering a pattern or decision whose rationale is unclear — "
+        "search for why it was done that way\n\n"
+        "SEARCH TIPS:\n"
+        "- Try 2-3 query variants (Chinese + English, different angles) for better recall\n"
+        "- Leave 'source' empty to search both agents, or set it to 'claude'/'codex'\n"
+        "- Use 'project' filter to narrow results when the topic is project-specific\n"
+        "- After finding a relevant result, use 'read' to get the full conversation context"
     ),
 )
 
@@ -56,26 +81,25 @@ def _get_conn() -> sqlite3.Connection:
 
 
 def _has_vectors(conn: sqlite3.Connection) -> bool:
-    return conn.execute(
-        "SELECT COUNT(*) FROM sqlite_master WHERE name='vec_turns'"
-    ).fetchone()[0] > 0
+    return has_complete_vectors(conn)
 
 
 _embedder = None
+_embedder_lock = threading.Lock()
+_index_ready = threading.Event()
+_index_thread: threading.Thread | None = None
+
 
 def _get_embedder():
     """Lazy-load embedder on first search that needs it."""
     global _embedder
-    if _embedder is None:
-        # Add NVIDIA DLL paths
-        venv = Path(__file__).parent / ".venv" / "Lib" / "site-packages" / "nvidia"
-        for sub in ["cudnn/bin", "cublas/bin", "cuda_runtime/bin", "cuda_nvrtc/bin"]:
-            dll_dir = venv / sub
-            if dll_dir.is_dir():
-                os.environ["PATH"] = str(dll_dir) + os.pathsep + os.environ.get("PATH", "")
+    if _embedder is not None:
+        return _embedder
 
-        from embed import create_embedder
-        _embedder = create_embedder()
+    with _embedder_lock:
+        if _embedder is None:
+            from embed import create_embedder
+            _embedder = create_embedder()
     return _embedder
 
 
@@ -93,122 +117,88 @@ def search(
     mode: str = "hybrid",
     limit: int = 10,
     project: str | None = None,
+    source: str | None = None,
 ) -> str:
-    """Search past Claude Code conversations.
+    """Search past Claude Code and Codex conversations.
 
     Args:
         query: Search query (Chinese or English)
         mode: "hybrid" (semantic + keyword, default), "fts" (keyword only, fast), or "dense" (semantic only)
         limit: Max results (default 10)
         project: Filter by project name substring
+        source: Optional source filter: "claude"/"cc" or "codex"
     """
+    if (
+        mode != "fts"
+        and _index_thread is not None
+        and not _index_ready.wait(timeout=_SEARCH_INDEX_WAIT_SECONDS)
+    ):
+        logger.warning("Timed out waiting for background indexing; searching existing vectors")
+
     conn = _get_conn()
-    has_vec = _has_vectors(conn)
 
-    results: list[tuple[int, float]] = []
-
-    if mode == "fts" or (mode != "dense" and not has_vec):
-        # FTS5 keyword search
-        safe_query = '"' + query.replace('"', '""') + '"'
-        try:
-            rows = conn.execute(
-                "SELECT rowid, rank FROM turns_fts WHERE turns_fts MATCH ? ORDER BY rank LIMIT ?",
-                (safe_query, limit),
-            ).fetchall()
-        except Exception:
-            terms = query.split()
-            parts = " OR ".join('"' + t.replace('"', '""') + '"' for t in terms if t)
-            rows = conn.execute(
-                "SELECT rowid, rank FROM turns_fts WHERE turns_fts MATCH ? ORDER BY rank LIMIT ?",
-                (parts, limit),
-            ).fetchall() if parts else []
-        results = [(tid, -rank) for tid, rank in rows]
-
-    elif mode == "dense" and has_vec:
+    embed_fn = None
+    if mode != "fts" and _has_vectors(conn):
         embedder = _get_embedder()
-        query_vec = _serialize_f32(embedder.embed_one(query))
-        rows = conn.execute(
-            "SELECT turn_id, distance FROM vec_turns WHERE embedding MATCH ? ORDER BY distance LIMIT ?",
-            (query_vec, limit),
-        ).fetchall()
-        max_dist = max(d for _, d in rows) if rows else 1.0
-        results = [(tid, 1 - dist / max_dist) for tid, dist in rows]
+        embed_fn = lambda q: _serialize_f32(embedder.embed_one(q))
 
-    else:  # hybrid
-        embedder = _get_embedder()
-        query_vec = _serialize_f32(embedder.embed_one(query))
+    results = unified_search(
+        conn,
+        query,
+        mode=mode,
+        limit=limit,
+        project=project,
+        source=source,
+        embed_fn=embed_fn,
+    )
 
-        dense_rows = conn.execute(
-            "SELECT turn_id, distance FROM vec_turns WHERE embedding MATCH ? ORDER BY distance LIMIT 30",
-            (query_vec,),
-        ).fetchall()
-
-        safe_query = '"' + query.replace('"', '""') + '"'
-        try:
-            fts_rows = conn.execute(
-                "SELECT rowid, rank FROM turns_fts WHERE turns_fts MATCH ? ORDER BY rank LIMIT 30",
-                (safe_query,),
-            ).fetchall()
-        except Exception:
-            terms = query.split()
-            parts = " OR ".join('"' + t.replace('"', '""') + '"' for t in terms if t)
-            fts_rows = conn.execute(
-                "SELECT rowid, rank FROM turns_fts WHERE turns_fts MATCH ? ORDER BY rank LIMIT 30",
-                (parts,),
-            ).fetchall() if parts else []
-
-        # RRF fusion
-        K = 60
-        scores: dict[int, float] = {}
-        for rank, (tid, _) in enumerate(dense_rows):
-            scores[tid] = scores.get(tid, 0) + 0.6 / (K + rank)
-        for rank, (tid, _) in enumerate(fts_rows):
-            scores[tid] = scores.get(tid, 0) + 0.4 / (K + rank)
-        results = sorted(scores.items(), key=lambda x: -x[1])[:limit]
-
-    # Filter by project
-    if project:
-        filtered = []
-        for tid, score in results:
-            row = conn.execute(
-                "SELECT s.project FROM turns t JOIN sessions s ON s.session_id=t.session_id WHERE t.id=?",
-                (tid,),
-            ).fetchone()
-            if row and project.lower() in (row[0] or "").lower():
-                filtered.append((tid, score))
-        results = filtered
-
-    # Format output
     if not results:
         conn.close()
         return "No results found."
 
     lines = []
-    for i, (tid, score) in enumerate(results, 1):
+    for i, (tid, score, duplicate_count) in enumerate(results, 1):
         row = conn.execute("""
             SELECT t.user_text, t.assistant_text, t.timestamp,
-                   s.project, t.session_id, t.turn_index
+                   s.project, s.source, t.session_id, t.turn_index
             FROM turns t JOIN sessions s ON s.session_id = t.session_id
             WHERE t.id = ?
         """, (tid,)).fetchone()
         if not row:
             continue
 
-        user_text, asst_text, ts, proj, sid, turn_idx = row
+        user_text, asst_text, ts, proj, result_source, sid, turn_idx = row
         proj_name = Path(proj).name if proj else "?"
         date = ts[:10] if ts else "?"
 
         tools = conn.execute(
-            "SELECT tool_name FROM tool_calls WHERE turn_id=?", (tid,)
+            "SELECT tool_name, tool_kind, summary FROM tool_calls "
+            "WHERE turn_id=? ORDER BY id LIMIT 8",
+            (tid,),
         ).fetchall()
-        tool_str = ", ".join(t[0] for t in tools) if tools else ""
+        tool_count = conn.execute(
+            "SELECT COUNT(*) FROM tool_calls WHERE turn_id=?",
+            (tid,),
+        ).fetchone()[0]
+        tool_str = format_tool_overview(
+            tools,
+            total_count=tool_count,
+        )
 
         user_preview = (user_text or "")[:300]
         asst_preview = (asst_text or "")[:500]
 
-        lines.append(f"### Result {i} — [{proj_name}] {date} (session {sid[:8]}… turn {turn_idx})")
+        duplicate_note = (
+            f"; +{duplicate_count - 1} fork copies collapsed"
+            if duplicate_count > 1
+            else ""
+        )
+        lines.append(
+            f"### Result {i} — [{result_source}/{proj_name}] {date} "
+            f"(session {sid[:8]}… turn {turn_idx}{duplicate_note})"
+        )
         if tool_str:
-            lines.append(f"**Tools:** {tool_str}")
+            lines.append(f"**Tools ({tool_count}):** {tool_str}")
         lines.append(f"**User:** {user_preview}")
         lines.append(f"**Assistant:** {asst_preview}")
         lines.append("")
@@ -222,6 +212,7 @@ def read(
     session: str,
     offset: int = 0,
     limit: int = 20,
+    verbose: bool = False,
 ) -> str:
     """Read turns from a specific conversation session.
 
@@ -229,11 +220,14 @@ def read(
         session: Session ID or substring to match
         offset: Start from this turn index (default 0)
         limit: Number of turns to read (default 20)
+        verbose: Return full thinking and agent prompt/result text. Keep limit
+                 small for very large turns.
     """
     conn = _get_conn()
 
     sessions = conn.execute(
-        "SELECT session_id, project, start_time, end_time FROM sessions WHERE session_id LIKE ?",
+        "SELECT session_id, source, project, start_time, end_time "
+        "FROM sessions WHERE session_id LIKE ?",
         (f"%{session}%",),
     ).fetchall()
 
@@ -243,13 +237,15 @@ def read(
 
     if len(sessions) > 1:
         lines = [f"Multiple sessions match '{session}':"]
-        for sid, proj, start, _ in sessions:
+        for sid, result_source, proj, start, _ in sessions:
             proj_name = Path(proj).name if proj else "?"
-            lines.append(f"- `{sid}` [{proj_name}] {start or '?'}")
+            lines.append(
+                f"- `{sid}` [{result_source}/{proj_name}] {start or '?'}"
+            )
         conn.close()
         return "\n".join(lines)
 
-    sid, project, start_time, end_time = sessions[0]
+    sid, result_source, project, start_time, end_time = sessions[0]
     proj_name = Path(project).name if project else "?"
 
     total = conn.execute("SELECT COUNT(*) FROM turns WHERE session_id=?", (sid,)).fetchone()[0]
@@ -262,6 +258,7 @@ def read(
 
     lines = []
     lines.append(f"**Session:** `{sid}`")
+    lines.append(f"**Source:** {result_source}")
     lines.append(f"**Project:** {proj_name}")
     lines.append(f"**Time:** {start_time or '?'} → {end_time or '?'}")
     lines.append(f"**Turns:** {total} total, showing {offset}–{offset + len(turns) - 1}")
@@ -269,7 +266,8 @@ def read(
 
     for turn_id, turn_idx, ts, user_text, asst_text, thinking in turns:
         tools = conn.execute(
-            "SELECT tool_name, summary, agent_prompt, agent_result FROM tool_calls WHERE turn_id=?",
+            "SELECT tool_name, tool_kind, summary, agent_prompt, agent_result "
+            "FROM tool_calls WHERE turn_id=?",
             (turn_id,),
         ).fetchall()
 
@@ -280,17 +278,32 @@ def read(
         if user_text:
             lines.append(f"**User:** {user_text}")
         if thinking:
-            lines.append(f"**Thinking:** {thinking[:500]}{'…' if len(thinking) > 500 else ''}")
+            thinking_text = (
+                thinking
+                if verbose
+                else thinking[:500] + ("…" if len(thinking) > 500 else "")
+            )
+            lines.append(f"**Thinking:** {thinking_text}")
         if asst_text:
             lines.append(f"**Assistant:** {asst_text}")
         if tools:
             tool_lines = []
-            for tn, ts_, ap, ar in tools:
-                tool_lines.append(f"- [{tn}] {ts_ or ''}")
+            for tn, tk, ts_, ap, ar in tools:
+                tool_lines.append(f"- [{tn} / {tk}] {ts_ or ''}")
                 if ap:
-                    tool_lines.append(f"  - Prompt: {ap[:300]}{'…' if len(ap) > 300 else ''}")
+                    prompt_text = (
+                        ap
+                        if verbose
+                        else ap[:300] + ("…" if len(ap) > 300 else "")
+                    )
+                    tool_lines.append(f"  - Prompt: {prompt_text}")
                 if ar:
-                    tool_lines.append(f"  - Result: {ar[:300]}{'…' if len(ar) > 300 else ''}")
+                    result_text = (
+                        ar
+                        if verbose
+                        else ar[:300] + ("…" if len(ar) > 300 else "")
+                    )
+                    tool_lines.append(f"  - Result: {result_text}")
             lines.append("**Tools:**\n" + "\n".join(tool_lines))
         lines.append("")
 
@@ -305,21 +318,35 @@ def read(
 def list_sessions(
     project: str | None = None,
     limit: int = 20,
+    source: str | None = None,
 ) -> str:
     """List conversation sessions.
 
     Args:
         project: Filter by project name substring
+        source: Optional source filter: "claude"/"cc" or "codex"
         limit: Max sessions to list (default 20)
     """
     conn = _get_conn()
 
-    query = """SELECT s.session_id, s.project, s.start_time, COUNT(t.id) as turns
+    query = """SELECT s.session_id, s.source, s.project, s.start_time, COUNT(t.id) as turns
                FROM sessions s LEFT JOIN turns t ON s.session_id = t.session_id"""
     params: list = []
+    conditions = []
     if project:
-        query += " WHERE s.project LIKE ?"
+        conditions.append("s.project LIKE ?")
         params.append(f"%{project}%")
+    if source:
+        normalized_source = (
+            "claude" if source.lower() in {"cc", "claude_code"} else source.lower()
+        )
+        if normalized_source not in {"claude", "codex"}:
+            conn.close()
+            return "Invalid source. Use 'claude'/'cc' or 'codex'."
+        conditions.append("s.source = ?")
+        params.append(normalized_source)
+    if conditions:
+        query += " WHERE " + " AND ".join(conditions)
     query += " GROUP BY s.session_id ORDER BY s.start_time DESC LIMIT ?"
     params.append(limit)
 
@@ -329,11 +356,17 @@ def list_sessions(
     if not rows:
         return "No sessions found."
 
-    lines = ["| Session | Project | Date | Turns |", "|---------|---------|------|-------|"]
-    for sid, proj, start, turns in rows:
+    lines = [
+        "| Session | Source | Project | Date | Turns |",
+        "|---------|--------|---------|------|-------|",
+    ]
+    for sid, result_source, proj, start, turns in rows:
         proj_name = Path(proj).name if proj else "?"
         date = start[:10] if start else "?"
-        lines.append(f"| `{sid[:12]}…` | {proj_name} | {date} | {turns} |")
+        lines.append(
+            f"| `{sid[:12]}…` | {result_source} | "
+            f"{proj_name} | {date} | {turns} |"
+        )
 
     lines.append(f"\n{len(rows)} sessions")
     return "\n".join(lines)
@@ -343,31 +376,176 @@ def list_sessions(
 # Background indexing
 # ---------------------------------------------------------------------------
 
-def _background_index():
-    """Run clean + embed incrementally in the background."""
-    project_dir = Path(__file__).parent
-    python = sys.executable
+_LOCK_FILE = Path(__file__).parent / "indexing.lock"
+_LOCK_WAIT_TIMEOUT = 4 * 60 * 60
+_SEARCH_INDEX_WAIT_SECONDS = 5
+
+
+def _pid_is_running(pid: int | None) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+        process_query_limited_information = 0x1000
+        handle = ctypes.windll.kernel32.OpenProcess(
+            process_query_limited_information,
+            False,
+            pid,
+        )
+        if not handle:
+            return False
+        ctypes.windll.kernel32.CloseHandle(handle)
+        return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _create_lock() -> bool:
+    try:
+        fd = os.open(_LOCK_FILE, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        return False
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump({"pid": os.getpid(), "time": time.time()}, handle)
+    return True
+
+
+def _acquire_lock() -> bool:
+    """Try to acquire indexing lock. Returns True if acquired."""
+    if _create_lock():
+        return True
 
     try:
-        logger.info("Background indexing: cleaning new sessions...")
-        subprocess.run(
-            [python, str(project_dir / "clean.py"), "--incremental", "--db", DB_PATH],
-            cwd=str(project_dir),
-            capture_output=True,
-            timeout=300,
+        lock_data = json.loads(_LOCK_FILE.read_text(encoding="utf-8"))
+        old_pid = lock_data.get("pid")
+        age = time.time() - lock_data.get("time", 0)
+        if _pid_is_running(old_pid):
+            logger.info(f"indexing lock held by pid={old_pid} ({age:.0f}s ago), waiting")
+            return False
+        logger.info(
+            f"removing stale lock for dead pid={old_pid} "
+            f"(age={age:.0f}s)"
         )
+    except Exception:
+        logger.info("removing unreadable indexing lock")
 
-        logger.info("Background indexing: embedding new turns...")
-        subprocess.run(
-            [python, str(project_dir / "embed.py"), "--db", DB_PATH],
-            cwd=str(project_dir),
-            capture_output=True,
-            timeout=600,
+    try:
+        _LOCK_FILE.unlink()
+    except FileNotFoundError:
+        pass
+
+    if _create_lock():
+        return True
+
+    if _LOCK_FILE.exists():
+        try:
+            lock_data = json.loads(_LOCK_FILE.read_text(encoding="utf-8"))
+            old_pid = lock_data.get("pid")
+            age = time.time() - lock_data.get("time", 0)
+            logger.info(f"indexing lock won by pid={old_pid} ({age:.0f}s ago), waiting")
+        except Exception:
+            pass
+    return False
+
+
+def _release_lock():
+    try:
+        lock_data = json.loads(_LOCK_FILE.read_text(encoding="utf-8"))
+        if lock_data.get("pid") == os.getpid():
+            _LOCK_FILE.unlink(missing_ok=True)
+    except FileNotFoundError:
+        pass
+    except Exception:
+        logger.warning("Failed to release indexing lock", exc_info=True)
+
+
+def _wait_for_lock_release() -> bool:
+    """Wait for the active indexer; return True if a stale lock was removed."""
+    deadline = time.monotonic() + _LOCK_WAIT_TIMEOUT
+    while time.monotonic() < deadline:
+        if not _LOCK_FILE.exists():
+            return False
+        try:
+            raw_lock = _LOCK_FILE.read_text(encoding="utf-8")
+            lock_data = json.loads(raw_lock)
+            old_pid = lock_data.get("pid")
+            age = time.time() - lock_data.get("time", 0)
+            if not _pid_is_running(old_pid):
+                if _LOCK_FILE.read_text(encoding="utf-8") == raw_lock:
+                    _LOCK_FILE.unlink()
+                    logger.info(
+                        f"removed stale lock while waiting "
+                        f"(pid={old_pid}, age={age:.0f}s)"
+                    )
+                    return True
+        except FileNotFoundError:
+            return False
+        except Exception:
+            logger.warning("Failed to inspect indexing lock while waiting", exc_info=True)
+        time.sleep(0.2)
+    logger.warning("Timed out waiting for indexing lock release")
+    return False
+
+
+def _run_step(label: str, cmd: list[str], *, cwd: str, timeout: int):
+    """Run a subprocess step with error logging. Returns True on success."""
+    logger.info(f"Background indexing: {label}...")
+    result = subprocess.run(
+        cmd, cwd=cwd, capture_output=True, timeout=timeout,
+        stdin=subprocess.DEVNULL,
+    )
+    if result.returncode != 0:
+        stderr = result.stderr.decode("utf-8", errors="replace").strip()
+        logger.error(f"{label} failed (exit {result.returncode}): {stderr[-500:]}")
+        return False
+    stdout = result.stdout.decode("utf-8", errors="replace").strip()
+    if stdout:
+        logger.info(f"{label}: {stdout[-300:]}")
+    return True
+
+
+def _background_index():
+    """Run the canonical clean + embed pipeline once per MCP startup group."""
+    acquired = _acquire_lock()
+    if not acquired:
+        removed_stale_lock = _wait_for_lock_release()
+        acquired = removed_stale_lock and _acquire_lock()
+        if not acquired:
+            _index_ready.set()
+            return
+
+    project_dir = Path(__file__).parent
+    python = sys.executable
+    cwd = str(project_dir)
+
+    try:
+        ok = _run_step(
+            "clean",
+            [python, str(project_dir / "clean.py"), "--incremental", "--quiet",
+             "--db", DB_PATH, "--trigger", "auto"],
+            cwd=cwd, timeout=300,
         )
+        if not ok:
+            return
 
-        logger.info("Background indexing complete.")
+        from embed import update_index
+        update_index(
+            Path(DB_PATH),
+            trigger="auto",
+            embedder_factory=_get_embedder,
+        )
+    except subprocess.TimeoutExpired as e:
+        logger.error(f"Background indexing timed out at step: {e.cmd}")
     except Exception as e:
-        logger.warning(f"Background indexing failed: {e}")
+        logger.error(f"Background indexing failed: {e}", exc_info=True)
+    finally:
+        _release_lock()
+        _index_ready.set()
 
 
 # ---------------------------------------------------------------------------
@@ -376,7 +554,7 @@ def _background_index():
 
 if __name__ == "__main__":
     # Start background indexing (non-blocking)
-    t = threading.Thread(target=_background_index, daemon=True)
-    t.start()
+    _index_thread = threading.Thread(target=_background_index, daemon=True)
+    _index_thread.start()
 
     mcp.run(transport="stdio")

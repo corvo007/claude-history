@@ -6,11 +6,11 @@
 
 ## English
 
-**Your Claude Code conversations are a gold mine. Stop losing them.**
+**Your Claude Code and Codex conversations are a gold mine. Stop losing them.**
 
-Claude Code generates thousands of conversation turns across hundreds of sessions — architecture decisions, debugging breakthroughs, product brainstorms, code reviews. All stored as bloated JSONL files where 80% is tool output noise.
+Claude Code and Codex generate thousands of conversation turns across hundreds of sessions — architecture decisions, debugging breakthroughs, product brainstorms, code reviews. They live in two different local formats, mixed with tool traffic and injected runtime context.
 
-claude-history distills 900MB of raw logs into a 28MB searchable database, then lets you find any past discussion in seconds.
+claude-history normalizes both sources into one searchable database. Searches cover both agents by default, while every result retains its `claude` or `codex` provenance.
 
 ```
 "cross-disciplinary thinking"  →  20 results across 8 sessions, 4 projects, 3 weeks
@@ -38,9 +38,11 @@ uv run python setup.py    # Auto-detects GPU, installs deps, builds index, confi
 
 ```mermaid
 graph LR
-    A["~/.claude/projects/<br/>660 sessions<br/>898 MB JSONL<br/>80% tool noise"] -->|clean.py| B["history.db<br/>sessions<br/>turns<br/>tool_calls<br/>28 MB"]
-    B -->|embed.py| C["history.db<br/>+ vec_turns<br/>+ turns_fts<br/>53 MB"]
-    C -->|search.py<br/>MCP server| D["Hybrid Search<br/>Dense + FTS5<br/>→ Ranked Results"]
+    A["~/.claude/projects/**/*.jsonl"] -->|Claude adapter| B["clean.py"]
+    X["~/.codex/sessions/**/rollout-*.jsonl"] -->|Codex adapter| B
+    B --> C["history.db<br/>sessions + source<br/>turns<br/>tool_calls"]
+    C -->|embed.py| E["history.db<br/>+ search_documents<br/>+ vec_documents<br/>+ turns_fts"]
+    E -->|search.py<br/>MCP server| D["Unified Hybrid Search<br/>Dense + FTS5<br/>source filter"]
 ```
 
 #### Cleaning
@@ -48,32 +50,45 @@ graph LR
 | Keep | Strip |
 |------|-------|
 | Your messages | Tool output (Bash stdout, file reads, grep results) |
-| Claude's responses | System messages, progress, attachments |
+| Claude/Codex responses | System messages, progress, attachments |
 | Thinking/reasoning blocks | Permission modes, queue operations |
-| Tool names + smart summaries | Raw tool input (code in Edit/Write) |
-| Agent prompts + results | Agent internal conversations |
+| Raw tool name + canonical kind + concise summary | Ordinary tool output and unbounded argument JSON |
+| Full agent prompts + results | Runtime/UI injection envelopes |
+| Real unanswered user turns | Empty process polls |
 
 Tool summaries are extracted per-tool type:
 
 ```mermaid
 graph TD
-    T["tool_use block"] --> E["Edit / Write → file path only"]
-    T --> B["Bash → description or command"]
-    T --> AG["Agent → full prompt + full result"]
-    T --> R["Read → file path"]
-    T --> G["Grep → pattern + path"]
-    T --> W["WebSearch → query"]
-    T --> M["MCP tools → simplified name"]
+    T["Claude/Codex tool event"] --> N["Shared normalizer"]
+    N --> RAW["raw tool_name"]
+    N --> K["canonical tool_kind"]
+    N --> S["bounded core-argument summary"]
+    N --> AG["agent tools: full prompt + full result"]
+    N --> U["unknown tools: raw name only"]
 ```
+
+Codex deferred App/plugin/MCP calls keep their raw function name while the
+separate namespace is used to assign `tool_kind=mcp`. Composite `web.run`
+calls extract nested search queries and fetch references instead of storing
+their full argument payload.
 
 #### Embedding
 
-| | Model | Dim | Speed | Total (5,445 turns) |
-|--|-------|-----|-------|---------------------|
-| GPU | BGE-M3 FP16 | 1024 | 67 turns/s | **78s** |
-| CPU | jina-v2-base-zh | 768 | 68 turns/s | **80s** |
+| | Model | Dim | Chunking |
+|--|-------|-----|----------|
+| GPU | BGE-M3 FP16 | 1024 | Exact model-tokenizer chunks capped below 512 tokens |
+| CPU | jina-v2-base-zh | 768 | Long-context field chunks |
 
 Auto-detects GPU. Falls back to CPU model seamlessly.
+
+FTS indexes the complete user, assistant, thinking, agent prompt/result, and
+tool-summary fields. Dense search embeds those same fields as separate chunks,
+then collapses chunk hits back to the best score per turn. Long reasoning is
+fully searchable without giving a long turn extra score merely because it
+produced more chunks. Keyword search prefers exact phrases and falls back to
+term recall when a multi-term phrase has no hit. Search previews show at most
+eight bounded tool summaries; `read` retains the full detail.
 
 #### Hybrid Search
 
@@ -97,25 +112,29 @@ Semantic search finds related concepts ("authentication issues" → "JWT token r
 uv run python search.py search "React Router" -n 20
 uv run python search.py search "auth bug" --mode fts          # keyword only, instant
 uv run python search.py search "deployment" --project myapp   # filter by project
+uv run python search.py search "proxy 403" --source codex      # only Codex
+uv run python search.py search "API design" --source cc        # only Claude Code
 
 # Browse
 uv run python search.py list
+uv run python search.py list --source codex
 uv run python search.py read 8afa30f8
 uv run python search.py read 8afa30f8 --offset 15 -n 10      # paginate
 
 # Update (incremental)
-uv run python clean.py --incremental && uv run python embed.py
+uv run python clean.py --incremental && uv run python embed.py  # imports both sources
+uv run python clean.py --source-type codex --incremental        # optional single-source import
 ```
 
 #### MCP Tools
 
 | Tool | Description |
 |------|-------------|
-| `search(query, mode, limit, project)` | Hybrid/semantic/keyword search |
-| `read(session, offset, limit)` | Read turns from a session |
-| `list_sessions(project, limit)` | Browse sessions |
+| `search(query, mode, limit, project, source)` | Unified hybrid/semantic/keyword search; `source` accepts `claude`, `cc`, or `codex` |
+| `read(session, offset, limit, verbose)` | Read turns; `verbose=true` exposes full thinking and agent prompt/result |
+| `list_sessions(project, limit, source)` | Browse sessions, optionally by source |
 
-Auto-indexes on every session start — no manual maintenance.
+The MCP server incrementally imports both sources and updates its indexes on startup.
 
 ### Installation
 
@@ -131,11 +150,12 @@ Requires: Python 3.12+, [uv](https://docs.astral.sh/uv/). GPU mode needs NVIDIA 
 Single portable `history.db`:
 
 ```sql
-sessions   (session_id, project, start_time, end_time, version, git_branch)
+sessions   (session_id, source, source_path, project, start_time, end_time, title, forked_from_id, ...)
 turns      (id, session_id, turn_index, timestamp, user_text, assistant_text, thinking)
-tool_calls (id, turn_id, tool_name, summary, agent_prompt, agent_result, is_error)
-vec_turns  -- sqlite-vec dense vectors
-turns_fts  -- FTS5 full-text index
+tool_calls       (id, turn_id, tool_name, tool_kind, summary, agent_prompt, agent_result, is_error)
+search_documents (id, turn_id, field, ordinal, text)
+vec_documents    -- sqlite-vec field-chunk vectors
+turns_fts        -- complete multi-field FTS5 index, one row per turn
 ```
 
 ### Why Not episodic-memory?
@@ -143,7 +163,7 @@ turns_fts  -- FTS5 full-text index
 | | episodic-memory | claude-history |
 |--|--|--|
 | Embedding model | all-MiniLM-L6-v2 (2019, English only) | BGE-M3 (2024, 100+ languages) |
-| Context window | 512 tokens, truncated to 2000 chars | 8192 tokens |
+| Long conversation fields | Turn-level truncation | Complete field-aware chunks; no turn-level truncation |
 | Chinese support | None | Native (BGE-M3 + jina-v2-base-zh) |
 | GPU support | None (CPU ONNX only) | FP16 Tensor Core |
 | Search quality | Broken (L2 treated as cosine) | Hybrid RRF (dense + FTS5) |
@@ -156,11 +176,11 @@ See the [full design document](docs/plans/2026-04-16-design-doc-en.md).
 
 ## 中文
 
-**你的 Claude Code 对话是一座金矿，别再让它们沉睡了。**
+**你的 Claude Code 和 Codex 对话是一座金矿，别再让它们沉睡了。**
 
-Claude Code 在数百个会话中产生了成千上万轮对话——架构决策、调试突破、产品脑暴、代码审查。全部以臃肿的 JSONL 文件存储，其中 80% 是工具输出噪音。
+Claude Code 和 Codex 在数百个会话中产生了成千上万轮对话——架构决策、调试突破、产品脑暴、代码审查。两者分别存储为不同的本地格式，并混有大量工具流量与运行时注入上下文。
 
-claude-history 将 900MB 原始日志提炼为 28MB 可搜索数据库，几秒钟找到任何历史讨论。
+claude-history 将两种来源统一清洗进一个可搜索数据库。默认跨两个 agent 检索，同时在每条结果上保留 `claude` 或 `codex` 来源。
 
 ```
 "跨学科 思维"      →  8 个会话、4 个项目、跨 3 周的 20 条结果
@@ -188,9 +208,11 @@ uv run python setup.py    # 自动检测 GPU、安装依赖、构建索引、配
 
 ```mermaid
 graph LR
-    A["~/.claude/projects/<br/>660 个会话<br/>898 MB JSONL<br/>80% 工具噪音"] -->|clean.py| B["history.db<br/>sessions<br/>turns<br/>tool_calls<br/>28 MB"]
-    B -->|embed.py| C["history.db<br/>+ vec_turns 向量<br/>+ turns_fts 全文<br/>53 MB"]
-    C -->|search.py<br/>MCP server| D["混合搜索<br/>语义 + 关键词<br/>→ 排序结果"]
+    A["~/.claude/projects/**/*.jsonl"] -->|Claude 适配器| B["clean.py"]
+    X["~/.codex/sessions/**/rollout-*.jsonl"] -->|Codex 适配器| B
+    B --> C["history.db<br/>sessions + source<br/>turns<br/>tool_calls"]
+    C -->|embed.py| E["history.db<br/>+ search_documents<br/>+ vec_documents 向量<br/>+ turns_fts 全文"]
+    E -->|search.py<br/>MCP server| D["统一混合搜索<br/>语义 + 关键词<br/>来源过滤"]
 ```
 
 #### 清洗策略
@@ -198,32 +220,42 @@ graph LR
 | 保留 | 剥离 |
 |------|------|
 | 你的消息 | 工具输出（Bash stdout、文件内容、搜索结果）|
-| Claude 的回复 | 系统消息、进度、附件 |
+| Claude/Codex 的回复 | 系统消息、进度、附件 |
 | 推理/思考过程 | 权限模式、队列操作 |
-| 工具名 + 智能摘要 | 原始工具输入（Edit/Write 中的代码）|
-| Agent prompt + 返回结果 | Agent 内部对话 |
+| 原始工具名 + 规范 kind + 精简摘要 | 普通工具输出和无界参数 JSON |
+| 完整 Agent prompt + 返回结果 | 运行时/UI 注入外壳 |
+| 真实但尚未回答的用户轮次 | 空进程轮询 |
 
 按工具类型提取摘要：
 
 ```mermaid
 graph TD
-    T["tool_use"] --> E["Edit / Write → 仅保留文件路径"]
-    T --> B["Bash → description 或 command"]
-    T --> AG["Agent → 完整 prompt + 完整结果"]
-    T --> R["Read → 文件路径"]
-    T --> G["Grep → 模式 + 路径"]
-    T --> W["WebSearch → 查询词"]
-    T --> M["MCP 工具 → 简化名称"]
+    T["Claude/Codex 工具事件"] --> N["共享归一化层"]
+    N --> RAW["原始 tool_name"]
+    N --> K["规范 tool_kind"]
+    N --> S["有界核心参数摘要"]
+    N --> AG["Agent：完整 prompt + 完整结果"]
+    N --> U["未知工具：仅原始名"]
 ```
+
+Codex 的 deferred App/plugin/MCP 调用保留原始函数名，同时用独立 namespace
+归类为 `tool_kind=mcp`。复合 `web.run` 调用会从嵌套结构提取搜索词与抓取引用，
+不会保存完整参数载荷。
 
 #### 嵌入模型
 
-| | 模型 | 维度 | 速度 | 5,445 轮总时间 |
-|--|------|------|------|---------------|
-| GPU | BGE-M3 FP16 | 1024 | 67 轮/秒 | **78 秒** |
-| CPU | jina-v2-base-zh | 768 | 68 轮/秒 | **80 秒** |
+| | 模型 | 维度 | 分块 |
+|--|------|------|------|
+| GPU | BGE-M3 FP16 | 1024 | 用模型自己的 tokenizer 精确分块，低于 512 tokens |
+| CPU | jina-v2-base-zh | 768 | 长上下文字段分块 |
 
 自动检测 GPU，无 GPU 时无缝回退到 CPU 模型。
+
+FTS 完整索引用户、助手、thinking、Agent prompt/result 和工具摘要。
+语义搜索把同一批字段分别分块嵌入，再把块命中折叠为每个 turn 的最佳分数；
+长推理不会被截断，也不会因为块数更多而重复加分。关键词搜索优先精确短语，
+多词短语零命中时退回分词召回。搜索预览最多显示 8 条有界工具摘要，`read`
+仍可读取完整细节。
 
 #### 混合搜索
 
@@ -247,25 +279,29 @@ graph LR
 uv run python search.py search "跨学科 思维" -n 20
 uv run python search.py search "React Router" --mode fts          # 纯关键词，秒出
 uv run python search.py search "部署方案" --project paper-qa-ui   # 按项目过滤
+uv run python search.py search "代理 403" --source codex           # 仅 Codex
+uv run python search.py search "API 设计" --source cc              # 仅 Claude Code
 
 # 浏览
 uv run python search.py list
+uv run python search.py list --source codex
 uv run python search.py read 8afa30f8
 uv run python search.py read 8afa30f8 --offset 15 -n 10          # 翻页
 
 # 增量更新
-uv run python clean.py --incremental && uv run python embed.py
+uv run python clean.py --incremental && uv run python embed.py  # 默认导入两种来源
+uv run python clean.py --source-type codex --incremental        # 可选：只导入 Codex
 ```
 
 #### MCP 工具（Claude 自动调用）
 
 | 工具 | 说明 |
 |------|------|
-| `search(query, mode, limit, project)` | 混合/语义/关键词搜索 |
-| `read(session, offset, limit)` | 读取某个会话的对话轮次 |
-| `list_sessions(project, limit)` | 浏览会话列表 |
+| `search(query, mode, limit, project, source)` | 统一混合/语义/关键词搜索；`source` 可用 `claude`、`cc`、`codex` |
+| `read(session, offset, limit, verbose)` | 读取对话；`verbose=true` 返回完整 thinking 和 Agent prompt/result |
+| `list_sessions(project, limit, source)` | 浏览会话列表，可按来源过滤 |
 
-每次启动自动增量索引，无需手动维护。
+MCP server 启动时自动增量导入两种来源并更新索引，无需手动维护。
 
 ### 安装细节
 
@@ -281,11 +317,12 @@ uv run python clean.py --incremental && uv run python embed.py
 单文件 `history.db`，可移植、可备份、任何 SQLite 客户端可查：
 
 ```sql
-sessions   (session_id, project, start_time, end_time, version, git_branch)
+sessions   (session_id, source, source_path, project, start_time, end_time, title, forked_from_id, ...)
 turns      (id, session_id, turn_index, timestamp, user_text, assistant_text, thinking)
-tool_calls (id, turn_id, tool_name, summary, agent_prompt, agent_result, is_error)
-vec_turns  -- sqlite-vec 密集向量
-turns_fts  -- FTS5 全文索引
+tool_calls       (id, turn_id, tool_name, tool_kind, summary, agent_prompt, agent_result, is_error)
+search_documents (id, turn_id, field, ordinal, text)
+vec_documents    -- sqlite-vec 字段分块向量
+turns_fts        -- 每个 turn 一行的完整多字段 FTS5 索引
 ```
 
 ### 为什么不用 episodic-memory？
@@ -293,7 +330,7 @@ turns_fts  -- FTS5 全文索引
 | | episodic-memory | claude-history |
 |--|--|--|
 | 嵌入模型 | all-MiniLM-L6-v2（2019，仅英文）| BGE-M3（2024，100+ 语言）|
-| 上下文窗口 | 512 tokens，截断到 2000 字符 | 8192 tokens |
+| 长对话字段 | turn 级截断 | 完整字段分块，无 turn 级截断 |
 | 中文支持 | 无 | 原生（BGE-M3 + jina-v2-base-zh）|
 | GPU 支持 | 无（仅 CPU ONNX）| FP16 Tensor Core |
 | 搜索质量 | 有 bug（L2 当 cosine 用）| 混合 RRF（语义 + 关键词）|

@@ -1,7 +1,7 @@
 {
   "name": "claude-history",
   "version": "0.1.0",
-  "description": "Clean, embed, and search Claude Code conversation history. Replaces episodic-memory with better Chinese support, GPU acceleration, and hybrid search.",
+  "description": "Unified local search for Claude Code and Codex conversation history, with Chinese support, GPU acceleration, hybrid retrieval, and source filtering.",
   "author": {
     "name": "oscar"
   },

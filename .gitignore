@@ -19,3 +19,13 @@ uv.lock
 # OS
 .DS_Store
 Thumbs.db
+
+# Runtime state and logs
+*.log
+indexing.lock
+history.db-*
+.coreml-cache/
+
+# Web UI
+web/node_modules/
+*.tsbuildinfo

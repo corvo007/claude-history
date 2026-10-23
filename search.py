@@ -1,10 +1,11 @@
-"""Hybrid search over cleaned Claude Code conversation history.
+"""Hybrid search over cleaned Claude Code and Codex conversation history.
 
 Combines dense vector similarity (sqlite-vec + BGE-M3) with
 FTS5 keyword matching for best retrieval quality.
 """
 
 import argparse
+import hashlib
 import os
 import sqlite3
 import struct
@@ -30,19 +31,86 @@ def serialize_f32(vec: np.ndarray) -> bytes:
     return struct.pack(f"{len(vec)}f", *vec)
 
 
+def format_tool_overview(
+    rows: list[tuple],
+    *,
+    total_count: int | None = None,
+    max_items: int = 8,
+    item_limit: int = 160,
+) -> str:
+    """Build a bounded tool-call preview without dropping stored details."""
+    total = len(rows) if total_count is None else total_count
+    pieces = []
+    for row in rows[:max_items]:
+        raw_name = str(row[0] or "")
+        tool_kind = str(row[1] or "unknown") if len(row) > 1 else "unknown"
+        summary = str(row[2] or "") if len(row) > 2 else ""
+        summary = " ".join(summary.split())
+        if len(summary) > item_limit:
+            summary = summary[:item_limit].rstrip() + "…"
+        label = f"[{raw_name}/{tool_kind}]"
+        pieces.append(f"{label} {summary}".rstrip())
+    if total > max_items:
+        pieces.append(f"… +{total - max_items} more")
+    return "; ".join(pieces)
+
+
 # ---------------------------------------------------------------------------
 # Search functions
 # ---------------------------------------------------------------------------
 
+def has_complete_vectors(conn: sqlite3.Connection) -> bool:
+    table = conn.execute(
+        "SELECT COUNT(*) FROM sqlite_master WHERE name='vec_documents'"
+    ).fetchone()[0] > 0
+    if not table:
+        return False
+    meta_table = conn.execute(
+        "SELECT COUNT(*) FROM sqlite_master WHERE name='index_meta'"
+    ).fetchone()[0] > 0
+    if not meta_table:
+        return False
+    row = conn.execute(
+        "SELECT value FROM index_meta WHERE key='dense_index_complete'"
+    ).fetchone()
+    return bool(row and row[0] == "1")
+
+
 def search_dense(conn: sqlite3.Connection, query_vec: bytes, limit: int = 20) -> list[tuple]:
-    """Vector similarity search via sqlite-vec. Returns [(turn_id, distance), ...]."""
-    return conn.execute("""
-        SELECT turn_id, distance
-        FROM vec_turns
+    """Search field chunks and collapse each turn to its best distance."""
+    document_limit = min(max(limit * 20, 200), 5_000)
+    document_rows = conn.execute("""
+        SELECT document_id, distance
+        FROM vec_documents
         WHERE embedding MATCH ?
         ORDER BY distance
         LIMIT ?
-    """, (query_vec, limit)).fetchall()
+    """, (query_vec, document_limit)).fetchall()
+    if not document_rows:
+        return []
+
+    document_ids = [row[0] for row in document_rows]
+    turn_by_document: dict[int, int] = {}
+    for start in range(0, len(document_ids), 900):
+        batch = document_ids[start:start + 900]
+        placeholders = ",".join("?" * len(batch))
+        turn_by_document.update(
+            conn.execute(
+                f"SELECT id, turn_id FROM search_documents "
+                f"WHERE id IN ({placeholders})",
+                batch,
+            ).fetchall()
+        )
+
+    best_by_turn: dict[int, float] = {}
+    for document_id, distance in document_rows:
+        turn_id = turn_by_document.get(document_id)
+        if turn_id is None:
+            continue
+        previous = best_by_turn.get(turn_id)
+        if previous is None or distance < previous:
+            best_by_turn[turn_id] = distance
+    return sorted(best_by_turn.items(), key=lambda item: item[1])[:limit]
 
 
 def search_fts(conn: sqlite3.Connection, query: str, limit: int = 20) -> list[tuple]:
@@ -50,26 +118,31 @@ def search_fts(conn: sqlite3.Connection, query: str, limit: int = 20) -> list[tu
     # Wrap in quotes to treat as phrase, escape internal quotes
     safe_query = '"' + query.replace('"', '""') + '"'
     try:
-        return conn.execute("""
+        rows = conn.execute("""
             SELECT rowid, rank
             FROM turns_fts
             WHERE turns_fts MATCH ?
             ORDER BY rank
             LIMIT ?
         """, (safe_query, limit)).fetchall()
+        if rows:
+            return rows
     except Exception:
-        # Fallback: split into individual quoted terms
-        terms = query.split()
-        if not terms:
-            return []
-        parts = " OR ".join('"' + t.replace('"', '""') + '"' for t in terms)
-        return conn.execute("""
-            SELECT rowid, rank
-            FROM turns_fts
-            WHERE turns_fts MATCH ?
-            ORDER BY rank
-            LIMIT ?
-        """, (parts, limit)).fetchall()
+        pass
+
+    # A valid phrase query can still return no rows when all terms exist but
+    # are not adjacent. Fall back to broad recall in that case as well.
+    terms = query.split()
+    if not terms:
+        return []
+    parts = " OR ".join('"' + t.replace('"', '""') + '"' for t in terms)
+    return conn.execute("""
+        SELECT rowid, rank
+        FROM turns_fts
+        WHERE turns_fts MATCH ?
+        ORDER BY rank
+        LIMIT ?
+    """, (parts, limit)).fetchall()
 
 
 def hybrid_search(
@@ -106,6 +179,250 @@ def hybrid_search(
 
 
 # ---------------------------------------------------------------------------
+# Fork-aware result collapsing
+# ---------------------------------------------------------------------------
+
+def _update_fingerprint(digest, value) -> None:
+    """Add one nullable scalar to a length-delimited content fingerprint."""
+    if value is None:
+        digest.update(b"\x00")
+        return
+    encoded = str(value).encode("utf-8")
+    digest.update(b"\x01")
+    digest.update(len(encoded).to_bytes(8, "big"))
+    digest.update(encoded)
+
+
+def _session_fork_roots(conn: sqlite3.Connection) -> dict[str, str]:
+    """Resolve every session to the oldest known ancestor in its fork lineage."""
+    parents: dict[str, str | None] = {
+        str(session_id): str(parent_id) if parent_id else None
+        for session_id, parent_id in conn.execute(
+            "SELECT session_id, forked_from_id FROM sessions"
+        )
+    }
+    roots: dict[str, str] = {}
+
+    for session_id in parents:
+        if session_id in roots:
+            continue
+
+        path: list[str] = []
+        seen: set[str] = set()
+        current = session_id
+        while current not in seen:
+            if current in roots:
+                root = roots[current]
+                break
+
+            seen.add(current)
+            path.append(current)
+            parent = parents.get(current)
+            if not parent:
+                root = current
+                break
+            if parent not in parents:
+                # Preserve a shared external parent ID so sibling forks still
+                # collapse even when the parent's rollout was not imported.
+                root = parent
+                break
+            current = parent
+        else:
+            # Corrupt cyclic ancestry should remain deterministic and must not
+            # make search loop forever.
+            root = min(seen)
+
+        for member in path:
+            roots[member] = root
+
+    return roots
+
+
+def _collapse_fork_duplicates(
+    conn: sqlite3.Connection,
+    results: list[tuple[int, float]],
+) -> list[tuple[int, float, int]]:
+    """Collapse exact copies of one turn within the same fork lineage.
+
+    The fingerprint covers all stored turn content and tool/subagent payloads.
+    Turn index is part of the grouping key, so a user intentionally repeating
+    the same message later in one conversation remains a separate result.
+    """
+    if not results:
+        return []
+
+    turn_ids = [turn_id for turn_id, _score in results]
+    turn_rows: dict[int, tuple] = {}
+    tools_by_turn: dict[int, list[tuple]] = {}
+
+    for start in range(0, len(turn_ids), 900):
+        batch = turn_ids[start:start + 900]
+        placeholders = ",".join("?" * len(batch))
+        rows = conn.execute(
+            f"""
+            SELECT t.id, t.session_id, t.turn_index, t.user_text,
+                   t.assistant_text, t.thinking, t.assistant_blocks,
+                   s.source, s.project
+            FROM turns t
+            JOIN sessions s ON s.session_id=t.session_id
+            WHERE t.id IN ({placeholders})
+            """,
+            batch,
+        ).fetchall()
+        turn_rows.update((row[0], row) for row in rows)
+
+        tool_rows = conn.execute(
+            f"""
+            SELECT turn_id, tool_name, tool_kind, summary,
+                   agent_prompt, agent_result, is_error
+            FROM tool_calls
+            WHERE turn_id IN ({placeholders})
+            ORDER BY turn_id, id
+            """,
+            batch,
+        ).fetchall()
+        for tool_row in tool_rows:
+            tools_by_turn.setdefault(tool_row[0], []).append(tool_row[1:])
+
+    fork_roots = _session_fork_roots(conn)
+    group_positions: dict[tuple, int] = {}
+    collapsed: list[tuple[int, float, int]] = []
+
+    for turn_id, score in results:
+        row = turn_rows.get(turn_id)
+        if row is None:
+            collapsed.append((turn_id, score, 1))
+            continue
+
+        (
+            _turn_id,
+            session_id,
+            turn_index,
+            user_text,
+            assistant_text,
+            thinking,
+            assistant_blocks,
+            source,
+            project,
+        ) = row
+
+        digest = hashlib.sha256()
+        for value in (
+            user_text,
+            assistant_text,
+            thinking,
+            assistant_blocks,
+        ):
+            _update_fingerprint(digest, value)
+        for tool_row in tools_by_turn.get(turn_id, []):
+            digest.update(b"\x02")
+            for value in tool_row:
+                _update_fingerprint(digest, value)
+
+        key = (
+            source or "",
+            project or "",
+            fork_roots.get(session_id, session_id),
+            turn_index,
+            digest.digest(),
+        )
+        existing_position = group_positions.get(key)
+        if existing_position is None:
+            group_positions[key] = len(collapsed)
+            collapsed.append((turn_id, score, 1))
+            continue
+
+        representative_id, representative_score, duplicate_count = (
+            collapsed[existing_position]
+        )
+        collapsed[existing_position] = (
+            representative_id,
+            representative_score,
+            duplicate_count + 1,
+        )
+
+    return collapsed
+
+
+# ---------------------------------------------------------------------------
+# Unified search (single entry point for all callers)
+# ---------------------------------------------------------------------------
+
+def unified_search(
+    conn: sqlite3.Connection,
+    query: str,
+    *,
+    mode: str = "hybrid",
+    limit: int = 10,
+    project: str | None = None,
+    source: str | None = None,
+    embed_fn=None,
+) -> list[tuple[int, float, int]]:
+    """High-level search with fetch-filter-trim pipeline.
+
+    Args:
+        embed_fn: callable(query_str) -> serialized_vector_bytes.
+                  Required for dense/hybrid; omit to force FTS fallback.
+    """
+    limit = max(1, min(limit, 100))
+    if source:
+        source = {
+            "cc": "claude",
+            "claude_code": "claude",
+        }.get(source.lower(), source.lower())
+        if source not in {"claude", "codex"}:
+            raise ValueError("source must be 'claude'/'cc' or 'codex'")
+
+    fetch_multiplier = 20 if project or source else 10
+    fetch_n = min(limit * fetch_multiplier, 1_000)
+    has_vec = has_complete_vectors(conn)
+
+    if mode == "fts" or not has_vec or not embed_fn:
+        fts_results = search_fts(conn, query, fetch_n)
+        results = [(tid, -rank) for tid, rank in fts_results]
+
+    elif mode == "dense":
+        query_vec = embed_fn(query)
+        dense_results = search_dense(conn, query_vec, fetch_n)
+        max_dist = max((d for _, d in dense_results), default=1.0) or 1.0
+        results = [(tid, 1 - dist / max_dist) for tid, dist in dense_results]
+
+    else:
+        query_vec = embed_fn(query)
+        results = hybrid_search(conn, query_vec, query, fetch_n,
+                                dense_k=fetch_n, fts_k=fetch_n)
+
+    if project or source:
+        tids = [tid for tid, _ in results]
+        if tids:
+            ph = ",".join("?" * len(tids))
+            session_rows = conn.execute(
+                f"SELECT t.id, s.project, s.source FROM turns t "
+                f"JOIN sessions s ON s.session_id=t.session_id "
+                f"WHERE t.id IN ({ph})", tids,
+            ).fetchall()
+            session_map = {
+                row[0]: (row[1], row[2])
+                for row in session_rows
+            }
+            results = [
+                (tid, score)
+                for tid, score in results
+                if (
+                    not project
+                    or project.lower()
+                    in (session_map.get(tid, ("", ""))[0] or "").lower()
+                )
+                and (
+                    not source
+                    or session_map.get(tid, ("", ""))[1] == source
+                )
+            ]
+
+    return _collapse_fork_duplicates(conn, results)[:limit]
+
+
+# ---------------------------------------------------------------------------
 # Result formatting
 # ---------------------------------------------------------------------------
 
@@ -115,10 +432,10 @@ def format_results(conn: sqlite3.Connection, results: list[tuple], verbose: bool
         return "No results found."
 
     lines = []
-    for i, (turn_id, score) in enumerate(results, 1):
+    for i, (turn_id, score, duplicate_count) in enumerate(results, 1):
         row = conn.execute("""
             SELECT t.user_text, t.assistant_text, t.timestamp,
-                   s.project, t.session_id, t.turn_index
+                   s.project, s.source, t.session_id, t.turn_index
             FROM turns t
             JOIN sessions s ON s.session_id = t.session_id
             WHERE t.id = ?
@@ -127,18 +444,43 @@ def format_results(conn: sqlite3.Connection, results: list[tuple], verbose: bool
         if not row:
             continue
 
-        user_text, assistant_text, timestamp, project, session_id, turn_index = row
+        (
+            user_text,
+            assistant_text,
+            timestamp,
+            project,
+            source,
+            session_id,
+            turn_index,
+        ) = row
         project_name = Path(project).name if project else "?"
         date = timestamp[:10] if timestamp else "?"
 
         # Tool calls for this turn
         tools = conn.execute(
-            "SELECT tool_name FROM tool_calls WHERE turn_id=?", (turn_id,)
+            "SELECT tool_name, tool_kind, summary FROM tool_calls "
+            "WHERE turn_id=? ORDER BY id LIMIT 8",
+            (turn_id,),
         ).fetchall()
-        tool_names = ", ".join(t[0] for t in tools) if tools else ""
+        tool_count = conn.execute(
+            "SELECT COUNT(*) FROM tool_calls WHERE turn_id=?",
+            (turn_id,),
+        ).fetchone()[0]
+        tool_names = format_tool_overview(
+            tools,
+            total_count=tool_count,
+        )
 
         lines.append(f"{'─' * 60}")
-        lines.append(f"#{i}  score={score:.4f}  [{project_name}] {date}  session={session_id[:8]}... turn={turn_index}")
+        duplicate_note = (
+            f"  (+{duplicate_count - 1} fork copies collapsed)"
+            if duplicate_count > 1
+            else ""
+        )
+        lines.append(
+            f"#{i}  score={score:.4f}  [{source}/{project_name}] {date}  "
+            f"session={session_id[:8]}... turn={turn_index}{duplicate_note}"
+        )
         if tool_names:
             lines.append(f"  Tools: {tool_names}")
 
@@ -171,7 +513,8 @@ def read_session(conn: sqlite3.Connection, session_id: str, offset: int = 0, lim
     """Read turns from a specific session."""
     # Find matching session (support substring match)
     sessions = conn.execute(
-        "SELECT session_id, project, start_time, end_time FROM sessions WHERE session_id LIKE ?",
+        "SELECT session_id, source, project, start_time, end_time "
+        "FROM sessions WHERE session_id LIKE ?",
         (f"%{session_id}%",),
     ).fetchall()
 
@@ -179,12 +522,14 @@ def read_session(conn: sqlite3.Connection, session_id: str, offset: int = 0, lim
         return f"No session found matching '{session_id}'"
     if len(sessions) > 1:
         lines = [f"Multiple sessions match '{session_id}':"]
-        for sid, proj, start, _ in sessions:
+        for sid, source, proj, start, _ in sessions:
             proj_name = Path(proj).name if proj else "?"
-            lines.append(f"  {sid}  [{proj_name}]  {start or '?'}")
+            lines.append(
+                f"  {sid}  [{source}/{proj_name}]  {start or '?'}"
+            )
         return "\n".join(lines)
 
-    sid, project, start_time, end_time = sessions[0]
+    sid, source, project, start_time, end_time = sessions[0]
     project_name = Path(project).name if project else "?"
 
     total_turns = conn.execute(
@@ -201,6 +546,7 @@ def read_session(conn: sqlite3.Connection, session_id: str, offset: int = 0, lim
 
     lines = []
     lines.append(f"Session: {sid}")
+    lines.append(f"Source: {source}")
     lines.append(f"Project: {project_name}  ({project})")
     lines.append(f"Time: {start_time or '?'} → {end_time or '?'}")
     lines.append(f"Turns: {total_turns} total, showing {offset}-{offset + len(turns) - 1}")
@@ -208,7 +554,8 @@ def read_session(conn: sqlite3.Connection, session_id: str, offset: int = 0, lim
 
     for turn_id, turn_idx, ts, user_text, asst_text, thinking in turns:
         tools = conn.execute(
-            "SELECT tool_name, summary, agent_prompt, agent_result FROM tool_calls WHERE turn_id=?",
+            "SELECT tool_name, tool_kind, summary, agent_prompt, agent_result "
+            "FROM tool_calls WHERE turn_id=?",
             (turn_id,),
         ).fetchall()
 
@@ -233,8 +580,8 @@ def read_session(conn: sqlite3.Connection, session_id: str, offset: int = 0, lim
 
         if tools:
             lines.append(f"\n  Tools ({len(tools)}):")
-            for tn, ts_, ap, ar in tools:
-                lines.append(f"    [{tn}] {ts_ or ''}")
+            for tn, tk, ts_, ap, ar in tools:
+                lines.append(f"    [{tn} / {tk}] {ts_ or ''}")
                 if ap:
                     ap_preview = ap[:200] + "..." if len(ap) > 200 else ap
                     lines.append(f"      Prompt: {ap_preview}")
@@ -251,7 +598,7 @@ def read_session(conn: sqlite3.Connection, session_id: str, offset: int = 0, lim
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Search or read Claude Code conversation history."
+        description="Search or read Claude Code and Codex conversation history."
     )
     sub = parser.add_subparsers(dest="command", help="Command")
 
@@ -273,6 +620,10 @@ def main():
     p_search.add_argument(
         "--project", type=str, default=None,
         help="Filter by project name substring",
+    )
+    p_search.add_argument(
+        "--source", choices=["claude", "cc", "codex"], default=None,
+        help="Filter by conversation source",
     )
 
     # --- read subcommand ---
@@ -298,6 +649,10 @@ def main():
         help="Filter by project name substring",
     )
     p_list.add_argument(
+        "--source", choices=["claude", "cc", "codex"], default=None,
+        help="Filter by conversation source",
+    )
+    p_list.add_argument(
         "--limit", "-n", type=int, default=20,
         help="Number of sessions to show (default: 20)",
     )
@@ -321,19 +676,32 @@ def main():
     conn = sqlite3.connect(str(args.db))
 
     if args.command == "list":
-        query = "SELECT s.session_id, s.project, s.start_time, COUNT(t.id) as turns FROM sessions s LEFT JOIN turns t ON s.session_id = t.session_id"
+        query = (
+            "SELECT s.session_id, s.source, s.project, s.start_time, "
+            "COUNT(t.id) as turns FROM sessions s "
+            "LEFT JOIN turns t ON s.session_id = t.session_id"
+        )
         params = []
+        conditions = []
         if args.project:
-            query += " WHERE s.project LIKE ?"
+            conditions.append("s.project LIKE ?")
             params.append(f"%{args.project}%")
+        if args.source:
+            conditions.append("s.source = ?")
+            params.append("claude" if args.source == "cc" else args.source)
+        if conditions:
+            query += " WHERE " + " AND ".join(conditions)
         query += " GROUP BY s.session_id ORDER BY s.start_time DESC LIMIT ?"
         params.append(args.limit)
 
         rows = conn.execute(query, params).fetchall()
-        for sid, proj, start, turns in rows:
+        for sid, source, proj, start, turns in rows:
             proj_name = Path(proj).name if proj else "?"
             date = start[:10] if start else "?"
-            print(f"  {sid[:12]}...  {turns:4d} turns  [{proj_name:20s}]  {date}")
+            print(
+                f"  {sid[:12]}...  {turns:4d} turns  "
+                f"[{source}/{proj_name:20s}]  {date}"
+            )
         print(f"\n{len(rows)} sessions")
 
     elif args.command == "read":
@@ -342,10 +710,8 @@ def main():
     elif args.command == "search":
         query = " ".join(args.query)
 
-        # Check if vec_turns exists
-        has_vec = conn.execute(
-            "SELECT COUNT(*) FROM sqlite_master WHERE name='vec_turns'"
-        ).fetchone()[0]
+        # Check if the field-chunk vector index exists.
+        has_vec = has_complete_vectors(conn)
 
         if args.mode in ("hybrid", "dense") and has_vec:
             import sqlite_vec
@@ -355,39 +721,19 @@ def main():
 
         t0 = time.time()
 
-        if args.mode == "fts" or not has_vec:
-            if not has_vec and args.mode != "fts":
-                print("Warning: no embeddings found, falling back to FTS search.", file=sys.stderr)
-            fts_results = search_fts(conn, query, args.limit)
-            results = [(tid, -rank) for tid, rank in fts_results]
-
-        elif args.mode == "dense":
+        embed_fn = None
+        if args.mode in ("hybrid", "dense") and has_vec:
             from embed import create_embedder
             embedder = create_embedder()
-            query_vec = serialize_f32(embedder.embed_one(query))
-            dense_results = search_dense(conn, query_vec, args.limit)
-            max_dist = max(d for _, d in dense_results) if dense_results else 1.0
-            results = [(tid, 1 - dist / max_dist) for tid, dist in dense_results]
+            embed_fn = lambda q: serialize_f32(embedder.embed_one(q))
+        elif not has_vec and args.mode != "fts":
+            print("Warning: no embeddings found, falling back to FTS search.", file=sys.stderr)
 
-        else:  # hybrid
-            from embed import create_embedder
-            embedder = create_embedder()
-            query_vec = serialize_f32(embedder.embed_one(query))
-            results = hybrid_search(conn, query_vec, query, args.limit)
-
+        results = unified_search(
+            conn, query, mode=args.mode, limit=args.limit,
+            project=args.project, source=args.source, embed_fn=embed_fn,
+        )
         elapsed = time.time() - t0
-
-        if args.project:
-            filtered = []
-            for turn_id, score in results:
-                project = conn.execute("""
-                    SELECT s.project FROM turns t
-                    JOIN sessions s ON s.session_id = t.session_id
-                    WHERE t.id = ?
-                """, (turn_id,)).fetchone()
-                if project and args.project.lower() in (project[0] or "").lower():
-                    filtered.append((turn_id, score))
-            results = filtered
 
         print(f'Search: "{query}" ({args.mode} mode, {elapsed:.2f}s)\n')
         print(format_results(conn, results, args.verbose))
