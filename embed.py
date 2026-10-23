@@ -1,7 +1,7 @@
 """Embedding pipeline for Claude Code and Codex conversation history.
 
-Reads cleaned turns from history.db, embeds with BGE-M3 (GPU) or
-jina-v2-base-zh (CPU), stores dense vectors in sqlite-vec + full text
+Reads cleaned turns from history.db, embeds with BGE-M3 (CUDA GPU or
+Apple MPS) or jina-v2-base-zh (CPU), stores dense vectors in sqlite-vec + full text
 in FTS5 for hybrid search.
 """
 
@@ -19,6 +19,8 @@ if not sys.stdout.line_buffering:
 import struct
 import time
 from pathlib import Path
+
+from project_names import project_name
 
 _log_file = Path(__file__).parent / "indexing.log"
 _fh = logging.FileHandler(_log_file, encoding="utf-8")
@@ -50,6 +52,10 @@ GPU_MODEL_FILE = "BAAI-bge-m3_fp16.onnx"
 GPU_TOKENIZER_FILE = "tokenizer.json"
 GPU_EMBEDDING_DIM = 1024
 
+# Apple Silicon: same BGE-M3 weights via PyTorch MPS (1024 dim, same space as GPU)
+MPS_MODEL_REPO = "BAAI/bge-m3"
+MPS_SUB_BATCH = 64
+
 # CPU model: jina-v2-base-zh via fastembed (768 dim)
 CPU_MODEL_NAME = "jinaai/jina-embeddings-v2-base-zh"
 CPU_EMBEDDING_DIM = 768
@@ -80,6 +86,16 @@ def _has_cuda() -> bool:
         return True
     except Exception:
         return False
+
+
+def _has_mps() -> bool:
+    if sys.platform != "darwin":
+        return False
+    try:
+        import torch
+    except ImportError:
+        return False
+    return torch.backends.mps.is_available()
 
 
 class GpuEmbedder:
@@ -171,6 +187,72 @@ class GpuEmbedder:
         return chunks
 
 
+class MpsEmbedder(GpuEmbedder):
+    """BGE-M3 FP16 via PyTorch MPS (Apple Silicon).
+
+    Same tokenizer, truncation and masked-mean pooling as GpuEmbedder, so
+    vectors live in the same space; only the runtime differs.
+    """
+
+    # Tokenization is identical to the GPU tokenizer file (verified on 1,500
+    # chunks), so the inherited refinement_key keeps existing chunking valid.
+
+    def __init__(self):
+        import torch
+
+        _status("Loading BGE-M3 FP16 (MPS)...")
+        t0 = time.time()
+        try:
+            tokenizer_path, model = self._load(local_only=True)
+        except Exception:
+            tokenizer_path, model = self._load(local_only=False)
+        self.torch = torch
+        self.model = model.to("mps").eval()
+        self.chunk_tokenizer = Tokenizer.from_file(tokenizer_path)
+        self.tokenizer = Tokenizer.from_file(tokenizer_path)
+        self.tokenizer.enable_padding(pad_id=1, pad_token="<pad>")
+        self.tokenizer.enable_truncation(max_length=MAX_TOKENS)
+        _status(f"  Loaded in {time.time() - t0:.1f}s")
+
+    @staticmethod
+    def _load(local_only: bool):
+        import torch
+        from transformers import AutoModel
+
+        tokenizer_path = hf_hub_download(
+            MPS_MODEL_REPO, "tokenizer.json", local_files_only=local_only
+        )
+        model = AutoModel.from_pretrained(
+            MPS_MODEL_REPO, dtype=torch.float16, local_files_only=local_only
+        )
+        return tokenizer_path, model
+
+    def embed_batch(self, texts: list[str]) -> np.ndarray:
+        # Length-sorted sub-batches keep padding (and wasted GPU work) low.
+        order = sorted(range(len(texts)), key=lambda i: len(texts[i]))
+        out = np.empty((len(texts), self.dim), dtype=np.float32)
+        for start in range(0, len(order), MPS_SUB_BATCH):
+            idx = order[start:start + MPS_SUB_BATCH]
+            out[idx] = self._embed_sub_batch([texts[i] for i in idx])
+        return out
+
+    def _embed_sub_batch(self, texts: list[str]) -> np.ndarray:
+        torch = self.torch
+        encoded = self.tokenizer.encode_batch(texts)
+        input_ids = torch.tensor([e.ids for e in encoded], device="mps")
+        attention_mask = torch.tensor(
+            [e.attention_mask for e in encoded], device="mps"
+        )
+        with torch.no_grad():
+            hidden = self.model(
+                input_ids=input_ids, attention_mask=attention_mask
+            ).last_hidden_state.float()
+        mask = attention_mask.unsqueeze(-1).float()
+        embeddings = (hidden * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1.0)
+        embeddings = torch.nn.functional.normalize(embeddings, dim=-1)
+        return embeddings.cpu().numpy().astype(np.float32)
+
+
 class CpuEmbedder:
     """jina-v2-base-zh via fastembed for CPU."""
 
@@ -197,6 +279,11 @@ def create_embedder(force_cpu: bool = False):
             return GpuEmbedder()
         except Exception as e:
             _status(f"  GPU failed ({e}), falling back to CPU")
+    if not force_cpu and _has_mps():
+        try:
+            return MpsEmbedder()
+        except Exception as e:
+            _status(f"  MPS failed ({e}), falling back to CPU")
     return CpuEmbedder()
 
 
@@ -332,9 +419,8 @@ def render_document_prefix(
     project: str | None,
     timestamp: str | None,
 ) -> str:
-    project_name = Path(project).name if project else "unknown"
     date = timestamp[:10] if timestamp else ""
-    return f"[{source}/{project_name}] [{date}] [{field}]\n"
+    return f"[{source}/{project_name(project)}] [{date}] [{field}]\n"
 
 
 def render_document_text(row: tuple) -> str:
@@ -823,7 +909,8 @@ def update_index(
     _logger.info("FTS5 index OK")
 
     document_count = count_unembedded_documents(conn)
-    target_dim = CPU_EMBEDDING_DIM if force_cpu or not _has_cuda() else GPU_EMBEDDING_DIM
+    accelerated = not force_cpu and (_has_cuda() or _has_mps())
+    target_dim = GPU_EMBEDDING_DIM if accelerated else CPU_EMBEDDING_DIM
     current_dim = existing_vector_dim(conn)
     if document_count == 0 and (
         current_dim is None or current_dim == target_dim
@@ -903,7 +990,10 @@ def update_index(
         "SELECT COUNT(*) FROM vec_documents"
     ).fetchone()[0]
     _logger.info(f"DONE trigger={trigger} embedded={total} total={vec_count} elapsed={elapsed:.1f}s")
-    _status(f"\nDone! {vec_count} chunks embedded in {elapsed:.1f}s ({total/elapsed:.0f} chunks/s)")
+    _status(
+        f"\nDone! {total} chunks embedded in {elapsed:.1f}s "
+        f"({total/elapsed:.0f} chunks/s); {vec_count} vectors total"
+    )
 
     # Legacy turn-level vectors are removed only after the replacement index
     # has completed successfully.

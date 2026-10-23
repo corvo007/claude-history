@@ -13,6 +13,8 @@ import sys
 import time
 from pathlib import Path
 
+from project_names import project_name
+
 # Fix Windows terminal encoding
 if sys.platform == "win32":
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -453,7 +455,7 @@ def format_results(conn: sqlite3.Connection, results: list[tuple], verbose: bool
             session_id,
             turn_index,
         ) = row
-        project_name = Path(project).name if project else "?"
+        project_label = project_name(project, "?")
         date = timestamp[:10] if timestamp else "?"
 
         # Tool calls for this turn
@@ -478,7 +480,7 @@ def format_results(conn: sqlite3.Connection, results: list[tuple], verbose: bool
             else ""
         )
         lines.append(
-            f"#{i}  score={score:.4f}  [{source}/{project_name}] {date}  "
+            f"#{i}  score={score:.4f}  [{source}/{project_label}] {date}  "
             f"session={session_id[:8]}... turn={turn_index}{duplicate_note}"
         )
         if tool_names:
@@ -530,7 +532,7 @@ def read_session(conn: sqlite3.Connection, session_id: str, offset: int = 0, lim
         return "\n".join(lines)
 
     sid, source, project, start_time, end_time = sessions[0]
-    project_name = Path(project).name if project else "?"
+    project_label = project_name(project, "?")
 
     total_turns = conn.execute(
         "SELECT COUNT(*) FROM turns WHERE session_id=?", (sid,)
@@ -547,7 +549,7 @@ def read_session(conn: sqlite3.Connection, session_id: str, offset: int = 0, lim
     lines = []
     lines.append(f"Session: {sid}")
     lines.append(f"Source: {source}")
-    lines.append(f"Project: {project_name}  ({project})")
+    lines.append(f"Project: {project_label}  ({project})")
     lines.append(f"Time: {start_time or '?'} → {end_time or '?'}")
     lines.append(f"Turns: {total_turns} total, showing {offset}-{offset + len(turns) - 1}")
     lines.append(f"{'═' * 60}")

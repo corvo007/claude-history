@@ -18,6 +18,10 @@ gpu = [
     "nvidia-cudnn-cu12>=9.21.0.82",
     "nvidia-cuda-runtime-cu12>=12.9.79",
 ]
+mps = [
+    "torch>=2.4",
+    "transformers>=4.44",
+]
 
 [project.scripts]
 claude-history = "clean:main"

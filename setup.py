@@ -8,6 +8,7 @@ Usage:
 
 import argparse
 import json
+import platform
 import shutil
 import subprocess
 import sys
@@ -64,6 +65,8 @@ def install_deps(use_gpu: bool):
     cmd = ["uv", "sync"]
     if use_gpu:
         cmd += ["--extra", "gpu"]
+    elif sys.platform == "darwin" and platform.machine() == "arm64":
+        cmd += ["--extra", "mps"]
     result = subprocess.run(cmd, cwd=str(PROJECT_DIR))
     if result.returncode != 0:
         print("Error: dependency installation failed.", file=sys.stderr)

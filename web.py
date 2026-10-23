@@ -9,6 +9,8 @@ import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+from project_names import project_name
+
 import numpy as np
 from fastapi import Depends, FastAPI, Query
 from fastapi.middleware.cors import CORSMiddleware
@@ -218,7 +220,7 @@ def get_projects(conn=Depends(get_db)) -> list[str]:
     ).fetchall()
     seen: dict[str, None] = {}
     for r in rows:
-        name = Path(r["project"]).name if r["project"] else None
+        name = project_name(r["project"], "") or None
         if name and name not in seen:
             seen[name] = None
     return list(seen.keys())
@@ -288,7 +290,7 @@ def get_sessions(
         SessionOut(
             session_id=r["session_id"],
             project=r["project"],
-            project_name=Path(r["project"]).name if r["project"] else "unknown",
+            project_name=project_name(r["project"]),
             start_time=r["start_time"],
             end_time=r["end_time"],
             git_branch=r["git_branch"],
@@ -352,7 +354,7 @@ def get_session_turns(session_id: str, conn=Depends(get_db)) -> SessionDetailRes
             session_id=session["session_id"],
             project=session["project"],
             project_name=(
-                Path(session["project"]).name if session["project"] else "unknown"
+                project_name(session["project"])
             ),
             start_time=session["start_time"],
             end_time=session["end_time"],
@@ -417,7 +419,7 @@ def do_search(req: SearchRequest, conn=Depends(get_db)) -> SearchResponse:
                 duplicate_count=duplicate_count,
                 session_id=row["session_id"],
                 project_name=(
-                    Path(row["project"]).name if row["project"] else "unknown"
+                    project_name(row["project"])
                 ),
                 timestamp=row["timestamp"],
                 turn_index=row["turn_index"],

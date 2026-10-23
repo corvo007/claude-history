@@ -78,9 +78,10 @@ their full argument payload.
 | | Model | Dim | Chunking |
 |--|-------|-----|----------|
 | GPU | BGE-M3 FP16 | 1024 | Exact model-tokenizer chunks capped below 512 tokens |
+| Apple Silicon (MPS) | BGE-M3 FP16 (PyTorch) | 1024 | Same as GPU; same vector space |
 | CPU | jina-v2-base-zh | 768 | Long-context field chunks |
 
-Auto-detects GPU. Falls back to CPU model seamlessly.
+Auto-detects CUDA, then Apple MPS (`uv sync --extra mps`), then falls back to the CPU model.
 
 FTS indexes the complete user, assistant, thinking, agent prompt/result, and
 tool-summary fields. Dense search embeds those same fields as separate chunks,
@@ -247,9 +248,10 @@ Codex 的 deferred App/plugin/MCP 调用保留原始函数名，同时用独立 
 | | 模型 | 维度 | 分块 |
 |--|------|------|------|
 | GPU | BGE-M3 FP16 | 1024 | 用模型自己的 tokenizer 精确分块，低于 512 tokens |
+| Apple Silicon (MPS) | BGE-M3 FP16 (PyTorch) | 1024 | 与 GPU 相同，同一向量空间 |
 | CPU | jina-v2-base-zh | 768 | 长上下文字段分块 |
 
-自动检测 GPU，无 GPU 时无缝回退到 CPU 模型。
+自动检测 CUDA，其次 Apple MPS（`uv sync --extra mps`），都没有时回退到 CPU 模型。
 
 FTS 完整索引用户、助手、thinking、Agent prompt/result 和工具摘要。
 语义搜索把同一批字段分别分块嵌入，再把块命中折叠为每个 turn 的最佳分数；

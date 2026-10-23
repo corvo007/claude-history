@@ -5,6 +5,7 @@ Usage: python bootstrap.py <script.py> [args...]
 """
 
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -50,6 +51,8 @@ def ensure_venv():
     cmd = ["uv", "sync"]
     if gpu:
         cmd += ["--extra", "gpu"]
+    elif sys.platform == "darwin" and platform.machine() == "arm64":
+        cmd += ["--extra", "mps"]
 
     subprocess.run(cmd, cwd=str(PROJECT_DIR), capture_output=True)
 

@@ -16,6 +16,8 @@ import threading
 import time
 from pathlib import Path
 
+from project_names import project_name
+
 import numpy as np
 from fastmcp import FastMCP
 from search import format_tool_overview, has_complete_vectors, unified_search
@@ -246,7 +248,7 @@ def read(
         return "\n".join(lines)
 
     sid, result_source, project, start_time, end_time = sessions[0]
-    proj_name = Path(project).name if project else "?"
+    proj_name = project_name(project, "?")
 
     total = conn.execute("SELECT COUNT(*) FROM turns WHERE session_id=?", (sid,)).fetchone()[0]
 
