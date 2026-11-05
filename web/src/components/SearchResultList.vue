@@ -63,6 +63,7 @@ function openResult(sessionId: string, turnIndex: number) {
           {{ store.searchResults[item.index].user_preview.slice(0, 120) || store.searchResults[item.index].assistant_preview.slice(0, 120) }}
         </div>
         <div class="result-meta">
+          <span>{{ store.searchResults[item.index].source }}</span>
           <span class="sid">{{ store.searchResults[item.index].session_id.slice(0, 8) }}</span>
           <span class="turn-idx">turn {{ store.searchResults[item.index].turn_index }}</span>
           <span>{{ formatDate(store.searchResults[item.index].timestamp) }}</span>

@@ -10,9 +10,10 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from project_names import project_name
+from source_utils import normalize_source
 
 import numpy as np
-from fastapi import Depends, FastAPI, Query
+from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -138,6 +139,7 @@ class TurnOut(BaseModel):
 
 class SessionOut(BaseModel):
     session_id: str
+    source: str
     project: str | None
     project_name: str
     start_time: str | None
@@ -152,6 +154,7 @@ class SearchHit(BaseModel):
     score: float
     duplicate_count: int
     session_id: str
+    source: str
     project_name: str
     timestamp: str | None
     turn_index: int
@@ -165,6 +168,7 @@ class SearchRequest(BaseModel):
     mode: str = "hybrid"
     limit: int = 20
     project: str | None = None
+    source: str | None = None
 
 
 class SearchResponse(BaseModel):
@@ -236,6 +240,7 @@ def get_branches(conn=Depends(get_db)) -> list[str]:
 
 @app.get("/api/sessions")
 def get_sessions(
+    source: str | None = Query(None),
     project: str | None = Query(None),
     branch: str | None = Query(None),
     date_from: str | None = Query(None),
@@ -243,13 +248,21 @@ def get_sessions(
     conn=Depends(get_db),
 ) -> list[SessionOut]:
     query = """
-        SELECT s.session_id, s.project, s.start_time, s.end_time,
+        SELECT s.session_id, s.source, s.project, s.start_time, s.end_time,
                s.git_branch, s.summary, COUNT(t.id) as turn_count
         FROM sessions s
         LEFT JOIN turns t ON s.session_id = t.session_id
     """
     conditions = []
     params: list = []
+
+    if source:
+        try:
+            source = normalize_source(source)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        conditions.append("s.source = ?")
+        params.append(source)
 
     if project:
         conditions.append("s.project LIKE ?")
@@ -289,6 +302,7 @@ def get_sessions(
     return [
         SessionOut(
             session_id=r["session_id"],
+            source=r["source"],
             project=r["project"],
             project_name=project_name(r["project"]),
             start_time=r["start_time"],
@@ -304,7 +318,7 @@ def get_sessions(
 @app.get("/api/sessions/{session_id}/turns")
 def get_session_turns(session_id: str, conn=Depends(get_db)) -> SessionDetailResponse:
     session = conn.execute(
-        """SELECT s.session_id, s.project, s.start_time, s.end_time,
+        """SELECT s.session_id, s.source, s.project, s.start_time, s.end_time,
                   s.git_branch, s.summary, COUNT(t.id) as turn_count
            FROM sessions s
            LEFT JOIN turns t ON s.session_id = t.session_id
@@ -352,6 +366,7 @@ def get_session_turns(session_id: str, conn=Depends(get_db)) -> SessionDetailRes
     return SessionDetailResponse(
         session=SessionOut(
             session_id=session["session_id"],
+            source=session["source"],
             project=session["project"],
             project_name=(
                 project_name(session["project"])
@@ -380,6 +395,11 @@ def get_session_turns(session_id: str, conn=Depends(get_db)) -> SessionDetailRes
 def do_search(req: SearchRequest, conn=Depends(get_db)) -> SearchResponse:
     t0 = time.time()
     mode_used = req.mode
+    if req.source:
+        try:
+            req.source = normalize_source(req.source)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     embed_fn = None
     if req.mode != "fts" and has_vectors(conn):
@@ -393,14 +413,14 @@ def do_search(req: SearchRequest, conn=Depends(get_db)) -> SearchResponse:
 
     results = unified_search(
         conn, req.query, mode=req.mode, limit=req.limit,
-        project=req.project, embed_fn=embed_fn,
+        project=req.project, source=req.source, embed_fn=embed_fn,
     )
 
     hits = []
     for tid, score, duplicate_count in results:
         row = conn.execute(
             """SELECT t.user_text, t.assistant_text, t.timestamp,
-                      s.project, t.session_id, t.turn_index
+                      s.project, s.source, t.session_id, t.turn_index
                FROM turns t JOIN sessions s ON s.session_id = t.session_id
                WHERE t.id = ?""",
             (tid,),
@@ -418,6 +438,7 @@ def do_search(req: SearchRequest, conn=Depends(get_db)) -> SearchResponse:
                 score=score,
                 duplicate_count=duplicate_count,
                 session_id=row["session_id"],
+                source=row["source"],
                 project_name=(
                     project_name(row["project"])
                 ),

@@ -6,11 +6,11 @@
 
 ## English
 
-**Your Claude Code and Codex conversations are a gold mine. Stop losing them.**
+**Your Claude Code, Codex, Antigravity and OpenCode conversations are a gold mine. Stop losing them.**
 
-Claude Code and Codex generate thousands of conversation turns across hundreds of sessions — architecture decisions, debugging breakthroughs, product brainstorms, code reviews. They live in two different local formats, mixed with tool traffic and injected runtime context.
+Claude Code and Codex generate thousands of conversation turns across hundreds of sessions — architecture decisions, debugging breakthroughs, product brainstorms, code reviews. They live in different local formats, mixed with tool traffic and injected runtime context.
 
-claude-history normalizes both sources into one searchable database. Searches cover both agents by default, while every result retains its `claude` or `codex` provenance.
+claude-history normalizes all available sources into one searchable database. Searches cover all four agents by default, while every result retains its `claude`, `codex`, `antigravity`, or `opencode` provenance.
 
 ```
 "cross-disciplinary thinking"  →  20 results across 8 sessions, 4 projects, 3 weeks
@@ -123,7 +123,7 @@ uv run python search.py read 8afa30f8
 uv run python search.py read 8afa30f8 --offset 15 -n 10      # paginate
 
 # Update (incremental)
-uv run python clean.py --incremental && uv run python embed.py  # imports both sources
+uv run python clean.py --incremental && uv run python embed.py  # imports all available sources
 uv run python clean.py --source-type codex --incremental        # optional single-source import
 ```
 
@@ -131,11 +131,53 @@ uv run python clean.py --source-type codex --incremental        # optional singl
 
 | Tool | Description |
 |------|-------------|
-| `search(query, mode, limit, project, source)` | Unified hybrid/semantic/keyword search; `source` accepts `claude`, `cc`, or `codex` |
+| `search(query, mode, limit, project, source)` | Unified hybrid/semantic/keyword search; `source` accepts `claude`/`cc`, `codex`, `antigravity`/`agy`, or `opencode` |
 | `read(session, offset, limit, verbose)` | Read turns; `verbose=true` exposes full thinking and agent prompt/result |
 | `list_sessions(project, limit, source)` | Browse sessions, optionally by source |
 
-The MCP server incrementally imports both sources and updates its indexes on startup.
+The MCP server incrementally imports all available sources and updates its indexes on startup.
+
+### Antigravity and OpenCode history import
+
+The default cleaner and MCP startup import all four available agents into the same
+history database. This imports their conversations; configuring the MCP server
+inside an agent is a separate client-side step.
+
+| Source | Native local storage | Supported format |
+|---|---|---|
+| Antigravity | `~/.gemini/antigravity/conversations/*.db` | 2.x SQLite with protobuf steps; verified against 2.28.2 |
+| OpenCode | `~/.local/share/opencode/opencode.db` | v2 `session_v2/session_message`; v1 `session/message/part` SQLite |
+
+```bash
+# Import one agent, or omit --source-type to import all available agents.
+uv run python clean.py --source-type antigravity --incremental
+uv run python clean.py --source-type opencode --incremental
+uv run python embed.py
+
+uv run python search.py search "previous decision" --source antigravity
+uv run python search.py search "previous decision" --source opencode
+uv run python search.py list --source opencode
+```
+
+Use `--antigravity-source DIR` / `--opencode-db FILE` for another location.
+OpenCode also honors `OPENCODE_DB` and `XDG_DATA_HOME`. Antigravity titles and
+workspace paths are enriched from `conversation_summaries.db` when present;
+conversation text always comes from the actual step records.
+
+Both adapters keep full user messages, assistant text, visible reasoning and
+subagent prompts/results. They remove system/context injections, compaction
+replays, progress/status events, signatures, media blobs, and ordinary tool
+outputs. Tool names and selected argument summaries share the existing normalizer.
+New session IDs are prefixed with `antigravity:` / `opencode:` to avoid collisions.
+SQLite reads use temporary snapshots including WAL data, and never modify the
+source database. Per-session fingerprints prevent duplicate imports and needless
+vector rebuilding. Source filters apply before retrieval limits, including dense
+search. CLI, MCP and WebUI all accept the new sources; the WebUI labels results.
+
+Older Antigravity `.pb` archives and pre-SQLite OpenCode JSON storage are not
+supported by these adapters. Unknown schemas/formats fail explicitly rather than
+scraping arbitrary strings. Restart an existing MCP connection after upgrading
+so it loads the new tool descriptions and source filters.
 
 ### Installation
 
@@ -177,17 +219,30 @@ See the [full design document](docs/plans/2026-04-16-design-doc-en.md).
 
 ## 中文
 
-**你的 Claude Code 和 Codex 对话是一座金矿，别再让它们沉睡了。**
+**你的 Claude Code、Codex、Antigravity 和 OpenCode 对话是一座金矿，别再让它们沉睡了。**
 
-Claude Code 和 Codex 在数百个会话中产生了成千上万轮对话——架构决策、调试突破、产品脑暴、代码审查。两者分别存储为不同的本地格式，并混有大量工具流量与运行时注入上下文。
+Claude Code、Codex、Antigravity 和 OpenCode 在数百个会话中产生了成千上万轮对话——架构决策、调试突破、产品脑暴、代码审查。两者分别存储为不同的本地格式，并混有大量工具流量与运行时注入上下文。
 
-claude-history 将两种来源统一清洗进一个可搜索数据库。默认跨两个 agent 检索，同时在每条结果上保留 `claude` 或 `codex` 来源。
+claude-history 将四种来源统一清洗进一个可搜索数据库。默认跨两个 agent 检索，同时在每条结果上保留 `claude` 或 `codex` 来源。
 
 ```
 "跨学科 思维"      →  8 个会话、4 个项目、跨 3 周的 20 条结果
 "Electron 安全"    →  你的安全对比、Apifox 分析、Linux 用户讨论
 "上次怎么解决的"    →  精确定位到调试 JWT 刷新逻辑的那次对话
 ```
+
+### Antigravity / OpenCode 历史导入
+
+默认清洗和 MCP 启动会合并四个 agent 的本地记录。可以用
+`--source-type antigravity` 或 `--source-type opencode` 单独导入，再运行
+`embed.py` 更新索引；检索和会话列表支持同名 `source` 筛选，Antigravity 也接受
+`agy`。WebUI 增加 agent 筛选和来源标签。
+
+保留完整对话、可见思考和子代理提示/结果，去除系统注入、压缩重放、进度通知、签名、
+媒体二进制与普通工具输出。读取包含 WAL 的临时快照，原数据库不作修改；按会话指纹
+增量更新。Antigravity 已验证本机 2.28.2 的 SQLite/protobuf 格式，OpenCode 支持
+v2 和 v1 的 SQLite 消息结构。更早的 Antigravity `.pb` 与 OpenCode JSON 存储暂未支持。
+已有 MCP 连接需要重新连接，才能加载新增来源说明和筛选选项。
 
 ### 快速开始
 

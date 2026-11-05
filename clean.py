@@ -1,6 +1,6 @@
-"""Claude Code and Codex conversation history cleaner.
+"""Claude Code, Codex, Antigravity and OpenCode conversation history cleaner.
 
-Reads raw JSONL session files from both agents and produces one structured
+Reads native JSONL and SQLite session records and produces one structured
 SQLite database with cleaned conversation data.
 """
 
@@ -24,6 +24,13 @@ from codex_source import (
     load_thread_metadata,
     process_codex_file,
 )
+from antigravity_source import (
+    ANTIGRAVITY_CONVERSATIONS_DIR,
+    load_conversation_metadata,
+    process_antigravity_database,
+)
+from opencode_source import OPENCODE_DB, process_opencode_database
+from source_utils import SOURCES, fingerprint
 from tool_normalization import (
     classify_tool,
     normalize_tool_call,
@@ -110,6 +117,13 @@ CREATE TABLE IF NOT EXISTS sync_state (
     file_path  TEXT PRIMARY KEY,
     mtime      REAL,
     size       INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS source_sync_state (
+    source_path TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    PRIMARY KEY (source_path, session_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project);
@@ -690,10 +704,44 @@ def process_file(fpath: Path) -> dict | None:
     return data
 
 
+def import_database_sessions(conn, datasets, *, incremental=False, project=None, session=None):
+    """Import SQLite projections per session, without caching filtered batches.
+
+    Fingerprints cover cleaned data rather than database file stats. WAL-only
+    updates, title edits and session deletion of all messages are detected;
+    unrelated auth/account writes do not churn turn IDs and dense vectors.
+    """
+    processed = skipped = turns = tools = 0
+    for data in datasets:
+        meta = data["meta"]
+        if project and project.lower() not in (meta.get("project") or "").lower():
+            continue
+        if session and session not in meta["session_id"]:
+            continue
+        digest = fingerprint(data)
+        key = (meta["source_path"], meta["session_id"])
+        previous = conn.execute(
+            "SELECT fingerprint FROM source_sync_state WHERE source_path=? AND session_id=?", key,
+        ).fetchone()
+        if incremental and previous and previous[0] == digest:
+            skipped += 1
+            continue
+        write_session(conn, data)
+        conn.execute(
+            "INSERT INTO source_sync_state VALUES (?, ?, ?) "
+            "ON CONFLICT(source_path,session_id) DO UPDATE SET fingerprint=excluded.fingerprint",
+            (*key, digest),
+        )
+        processed += 1
+        turns += len(data["turns"])
+        tools += sum(len(t["tools"]) for t in data["turns"])
+    return processed, skipped, turns, tools
+
+
 def main():
     parser = argparse.ArgumentParser(
         description=(
-            "Clean Claude Code and Codex conversation history into one "
+            "Clean Claude Code, Codex, Antigravity and OpenCode history into one "
             "structured SQLite database."
         )
     )
@@ -707,7 +755,7 @@ def main():
     )
     parser.add_argument(
         "--source-type",
-        choices=["all", "claude", "codex"],
+        choices=["all", *SOURCES],
         default="all",
         help="Sources to import (default: all available sources)",
     )
@@ -719,6 +767,14 @@ def main():
             "Optional Codex state SQLite for titles and thread metadata "
             "(default: newest ~/.codex/state_*.sqlite)"
         ),
+    )
+    parser.add_argument(
+        "--opencode-db", type=Path, default=OPENCODE_DB,
+        help=f"OpenCode SQLite database (default: {OPENCODE_DB})",
+    )
+    parser.add_argument(
+        "--antigravity-source", type=Path, default=ANTIGRAVITY_CONVERSATIONS_DIR,
+        help=f"Antigravity conversation database directory (default: {ANTIGRAVITY_CONVERSATIONS_DIR})",
     )
     parser.add_argument(
         "--db", type=Path, default=Path("history.db"),
@@ -807,7 +863,19 @@ def main():
             )
             sys.exit(1)
 
-    if not source_files:
+    database_sources = []
+    if args.source_type in {"all", "opencode"}:
+        if args.opencode_db.is_file():
+            database_sources.append(("opencode", args.opencode_db))
+        elif args.source_type == "opencode":
+            parser.error(f"OpenCode database not found: {args.opencode_db}")
+    if args.source_type in {"all", "antigravity"}:
+        if args.antigravity_source.is_dir():
+            database_sources.extend(("antigravity", p) for p in sorted(args.antigravity_source.glob("*.db")))
+        elif args.source_type == "antigravity":
+            parser.error(f"Antigravity conversation directory not found: {args.antigravity_source}")
+
+    if not source_files and not database_sources:
         _logger.error("no conversation source files found")
         print("Error: no conversation source files found", file=sys.stderr)
         sys.exit(1)
@@ -828,7 +896,34 @@ def main():
 
     errors = 0
 
-    processed_by_source = {"claude": 0, "codex": 0}
+    processed_by_source = dict.fromkeys(SOURCES, 0)
+
+    antigravity_metadata = {}
+    if any(source == "antigravity" for source, _ in database_sources):
+        try:
+            antigravity_metadata = load_conversation_metadata(args.antigravity_source)
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            _logger.warning(f"Antigravity sidebar metadata unavailable: {exc}")
+
+    for source_name, fpath in database_sources:
+        try:
+            datasets = (process_opencode_database(fpath) if source_name == "opencode" else
+                        [process_antigravity_database(fpath, metadata=antigravity_metadata)])
+            p, s, t, tc = import_database_sessions(
+                conn, datasets, incremental=args.incremental, project=args.project, session=args.session,
+            )
+            conn.commit()
+            processed += p
+            skipped += s
+            total_turns += t
+            total_tools += tc
+            processed_by_source[source_name] += p
+            print(f"  [{source_name}] {fpath.name}: {p} imported, {s} unchanged, {t} turns, {tc} tools")
+        except Exception as exc:
+            conn.rollback()
+            errors += 1
+            _logger.exception(f"Error importing {source_name} database {fpath}")
+            print(f"Error importing [{source_name}] {fpath.name}: {exc}", file=sys.stderr)
 
     for source_name, fpath in source_files:
         mtime, size = get_file_stat(fpath)
@@ -952,12 +1047,17 @@ def main():
     print(
         f"  Sources: Claude Code {processed_by_source['claude']}, "
         f"Codex {processed_by_source['codex']}"
+        f", Antigravity {processed_by_source['antigravity']}"
+        f", OpenCode {processed_by_source['opencode']}"
     )
     print(f"  Turns: {total_turns}")
     print(f"  Tool calls: {total_tools}")
     print(f"  Database: {args.db} ({db_size:,} bytes / {db_size/1024/1024:.1f} MB)")
 
     conn.close()
+
+    if errors:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

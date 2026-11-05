@@ -28,13 +28,14 @@ _COMMAND_NAMES = {
     "shell_command",
     "shell",
 }
-_CODE_EXEC_NAMES = {"exec", "js"}
-_FILE_READ_NAMES = {"read"}
-_FILE_CHANGE_NAMES = {"edit", "write", "apply_patch"}
+_CODE_EXEC_NAMES = {"exec", "js", "execute"}
+_FILE_READ_NAMES = {"read", "read_file", "view_file"}
+_FILE_CHANGE_NAMES = {"edit", "write", "apply_patch", "edit_file", "write_file"}
 _CODE_SEARCH_NAMES = {"grep", "glob"}
 _WEB_SEARCH_NAMES = {"websearch", "web_search"}
 _WEB_FETCH_NAMES = {"webfetch", "web_fetch"}
 _PLAN_NAMES = {
+    "manage_task",
     "todowrite",
     "taskcreate",
     "taskupdate",
@@ -48,12 +49,14 @@ _PLAN_NAMES = {
     "update_goal",
 }
 _AGENT_SPAWN_NAMES = {
+    "subagent", "invoke_subagent", "browser_subagent",
     "agent",
     "task",
     "spawn_agent",
     "create_thread",
 }
 _AGENT_MESSAGE_NAMES = {
+    "agent_message",
     "sendmessage",
     "send_message",
     "followup_task",
@@ -66,7 +69,7 @@ _AGENT_CONTROL_NAMES = {
     "teamcreate",
     "teamdelete",
 }
-_AGENT_WAIT_NAMES = {"taskoutput", "wait_agent"}
+_AGENT_WAIT_NAMES = {"taskoutput", "wait_agent", "subagent_result"}
 _TOOL_DISCOVERY_NAMES = {
     "toolsearch",
     "tool_search",
@@ -84,7 +87,7 @@ _IMAGE_NAMES = {
     "imagegen",
     "view_image",
 }
-_USER_INPUT_NAMES = {"askuserquestion", "request_user_input"}
+_USER_INPUT_NAMES = {"askuserquestion", "request_user_input", "question", "ask_question"}
 _PROCESS_INPUT_NAMES = {"write_stdin", "send_input"}
 _PROCESS_WAIT_NAMES = {"wait"}
 _CODE_INTELLIGENCE_NAMES = {"lsp"}
@@ -206,6 +209,10 @@ def classify_tool(
         return _web_run_kind(arguments)
     if name in _COMMAND_NAMES:
         return "command"
+    if name == "run_command":
+        return "command"
+    if name == "call_mcp_tool":
+        return "mcp"
     if name in _CODE_EXEC_NAMES:
         return "code_exec"
     if name in _FILE_READ_NAMES:
@@ -507,9 +514,29 @@ def normalize_tool_call(
     namespace: str | None = None,
 ) -> dict[str, Any] | None:
     """Normalize one tool call, returning ``None`` for empty process polls."""
-    del source  # Reserved for future source-specific aliases.
     raw_name = str(raw_name or "")
     arguments = decode_arguments(raw_arguments)
+    if source == "opencode" and isinstance(arguments, dict) and "filePath" in arguments:
+        arguments = {**arguments, "file_path": arguments["filePath"]}
+    if source == "antigravity" and isinstance(arguments, dict):
+        # These names come from the native tool schemas. Keep only parameters
+        # used by the shared summary functions; never copy Content/Replacement.
+        arguments = dict(arguments)
+        aliases = {
+            "Path": "path", "AbsolutePath": "path", "TargetFile": "file_path",
+            "CommandLine": "command", "Query": "query", "SearchQuery": "query",
+            "Prompt": "prompt", "Message": "message", "TaskId": "target",
+            "toolSummary": "description", "Action": "status",
+        }
+        for key, alias in aliases.items():
+            if key in arguments:
+                arguments.setdefault(alias, arguments[key])
+        if raw_name == "call_mcp_tool":
+            nested = decode_arguments(arguments.get("Arguments", {}))
+            arguments = {
+                **(nested if isinstance(nested, dict) else {}),
+                "target": f"{arguments.get('ServerName', '')}/{arguments.get('ToolName', '')}",
+            }
     tool_kind = classify_tool(
         raw_name,
         arguments,

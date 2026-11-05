@@ -1,4 +1,4 @@
-"""Hybrid search over cleaned Claude Code and Codex conversation history.
+"""Hybrid search over cleaned Claude Code, Codex, Antigravity and OpenCode conversation history.
 
 Combines dense vector similarity (sqlite-vec + BGE-M3) with
 FTS5 keyword matching for best retrieval quality.
@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 
 from project_names import project_name
+from source_utils import SOURCES, SOURCE_ALIASES, normalize_source
 
 # Fix Windows terminal encoding
 if sys.platform == "win32":
@@ -78,16 +79,34 @@ def has_complete_vectors(conn: sqlite3.Connection) -> bool:
     return bool(row and row[0] == "1")
 
 
-def search_dense(conn: sqlite3.Connection, query_vec: bytes, limit: int = 20) -> list[tuple]:
+def _session_filter(project, source):
+    conditions, params = [], []
+    if project:
+        conditions.append("s.project LIKE ?")
+        params.append(f"%{project}%")
+    if source:
+        conditions.append("s.source=?")
+        params.append(source)
+    return " AND ".join(conditions), params
+
+
+def search_dense(conn: sqlite3.Connection, query_vec: bytes, limit: int = 20, *, project=None, source=None) -> list[tuple]:
     """Search field chunks and collapse each turn to its best distance."""
     document_limit = min(max(limit * 20, 200), 5_000)
-    document_rows = conn.execute("""
+    condition, params = _session_filter(project, source)
+    restriction = (
+        "AND document_id IN (SELECT d.id FROM search_documents d "
+        "JOIN turns t ON t.id=d.turn_id JOIN sessions s ON s.session_id=t.session_id "
+        f"WHERE {condition})" if condition else ""
+    )
+    document_rows = conn.execute(f"""
         SELECT document_id, distance
         FROM vec_documents
         WHERE embedding MATCH ?
+        {restriction}
         ORDER BY distance
         LIMIT ?
-    """, (query_vec, document_limit)).fetchall()
+    """, (query_vec, *params, document_limit)).fetchall()
     if not document_rows:
         return []
 
@@ -115,18 +134,25 @@ def search_dense(conn: sqlite3.Connection, query_vec: bytes, limit: int = 20) ->
     return sorted(best_by_turn.items(), key=lambda item: item[1])[:limit]
 
 
-def search_fts(conn: sqlite3.Connection, query: str, limit: int = 20) -> list[tuple]:
+def search_fts(conn: sqlite3.Connection, query: str, limit: int = 20, *, project=None, source=None) -> list[tuple]:
     """FTS5 keyword search. Returns [(turn_id, rank), ...]."""
     # Wrap in quotes to treat as phrase, escape internal quotes
     safe_query = '"' + query.replace('"', '""') + '"'
+    condition, params = _session_filter(project, source)
+    restriction = (
+        "AND rowid IN (SELECT t.id FROM turns t "
+        f"JOIN sessions s ON s.session_id=t.session_id WHERE {condition})"
+        if condition else ""
+    )
     try:
-        rows = conn.execute("""
+        rows = conn.execute(f"""
             SELECT rowid, rank
             FROM turns_fts
             WHERE turns_fts MATCH ?
+            {restriction}
             ORDER BY rank
             LIMIT ?
-        """, (safe_query, limit)).fetchall()
+        """, (safe_query, *params, limit)).fetchall()
         if rows:
             return rows
     except Exception:
@@ -138,13 +164,14 @@ def search_fts(conn: sqlite3.Connection, query: str, limit: int = 20) -> list[tu
     if not terms:
         return []
     parts = " OR ".join('"' + t.replace('"', '""') + '"' for t in terms)
-    return conn.execute("""
+    return conn.execute(f"""
         SELECT rowid, rank
         FROM turns_fts
         WHERE turns_fts MATCH ?
+        {restriction}
         ORDER BY rank
         LIMIT ?
-    """, (parts, limit)).fetchall()
+    """, (parts, *params, limit)).fetchall()
 
 
 def hybrid_search(
@@ -156,14 +183,15 @@ def hybrid_search(
     fts_weight: float = 0.4,
     dense_k: int = 30,
     fts_k: int = 30,
+    *, project=None, source=None,
 ) -> list[tuple]:
     """Hybrid search combining dense and FTS5 results via RRF (Reciprocal Rank Fusion).
 
     Returns [(turn_id, score), ...] sorted by score descending.
     """
     # Get results from both channels
-    dense_results = search_dense(conn, query_vec, dense_k)
-    fts_results = search_fts(conn, query_text, fts_k)
+    dense_results = search_dense(conn, query_vec, dense_k, project=project, source=source)
+    fts_results = search_fts(conn, query_text, fts_k, project=project, source=source)
 
     # RRF scoring: score = weight * 1/(k+rank)
     K = 60  # RRF constant
@@ -368,31 +396,26 @@ def unified_search(
     """
     limit = max(1, min(limit, 100))
     if source:
-        source = {
-            "cc": "claude",
-            "claude_code": "claude",
-        }.get(source.lower(), source.lower())
-        if source not in {"claude", "codex"}:
-            raise ValueError("source must be 'claude'/'cc' or 'codex'")
+        source = normalize_source(source)
 
     fetch_multiplier = 20 if project or source else 10
     fetch_n = min(limit * fetch_multiplier, 1_000)
     has_vec = has_complete_vectors(conn)
 
     if mode == "fts" or not has_vec or not embed_fn:
-        fts_results = search_fts(conn, query, fetch_n)
+        fts_results = search_fts(conn, query, fetch_n, project=project, source=source)
         results = [(tid, -rank) for tid, rank in fts_results]
 
     elif mode == "dense":
         query_vec = embed_fn(query)
-        dense_results = search_dense(conn, query_vec, fetch_n)
+        dense_results = search_dense(conn, query_vec, fetch_n, project=project, source=source)
         max_dist = max((d for _, d in dense_results), default=1.0) or 1.0
         results = [(tid, 1 - dist / max_dist) for tid, dist in dense_results]
 
     else:
         query_vec = embed_fn(query)
         results = hybrid_search(conn, query_vec, query, fetch_n,
-                                dense_k=fetch_n, fts_k=fetch_n)
+                                dense_k=fetch_n, fts_k=fetch_n, project=project, source=source)
 
     if project or source:
         tids = [tid for tid, _ in results]
@@ -600,7 +623,7 @@ def read_session(conn: sqlite3.Connection, session_id: str, offset: int = 0, lim
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Search or read Claude Code and Codex conversation history."
+        description="Search or read Claude Code, Codex, Antigravity and OpenCode conversation history."
     )
     sub = parser.add_subparsers(dest="command", help="Command")
 
@@ -624,7 +647,7 @@ def main():
         help="Filter by project name substring",
     )
     p_search.add_argument(
-        "--source", choices=["claude", "cc", "codex"], default=None,
+        "--source", choices=[*SOURCES, *SOURCE_ALIASES], default=None,
         help="Filter by conversation source",
     )
 
@@ -651,7 +674,7 @@ def main():
         help="Filter by project name substring",
     )
     p_list.add_argument(
-        "--source", choices=["claude", "cc", "codex"], default=None,
+        "--source", choices=[*SOURCES, *SOURCE_ALIASES], default=None,
         help="Filter by conversation source",
     )
     p_list.add_argument(
@@ -690,7 +713,7 @@ def main():
             params.append(f"%{args.project}%")
         if args.source:
             conditions.append("s.source = ?")
-            params.append("claude" if args.source == "cc" else args.source)
+            params.append(normalize_source(args.source))
         if conditions:
             query += " WHERE " + " AND ".join(conditions)
         query += " GROUP BY s.session_id ORDER BY s.start_time DESC LIMIT ?"

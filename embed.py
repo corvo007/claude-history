@@ -1,4 +1,4 @@
-"""Embedding pipeline for Claude Code and Codex conversation history.
+"""Embedding pipeline for Claude Code, Codex, Antigravity and OpenCode conversation history.
 
 Reads cleaned turns from history.db, embeds with BGE-M3 (CUDA GPU or
 Apple MPS) or jina-v2-base-zh (CPU), stores dense vectors in sqlite-vec + full text

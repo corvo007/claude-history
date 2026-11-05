@@ -18,6 +18,7 @@ export const useHistoryStore = defineStore('history', () => {
 
   // Filters
   const filterProject = ref('')
+  const filterSource = ref('')
   const filterBranch = ref('')
   const filterDateFrom = ref('')
   const filterDateTo = ref('')
@@ -46,6 +47,9 @@ export const useHistoryStore = defineStore('history', () => {
 
   const filteredSessions = computed(() => {
     let list = allSessions.value
+    if (filterSource.value) {
+      list = list.filter((s) => s.source === filterSource.value)
+    }
     if (filterProject.value) {
       list = list.filter((s) => s.project_name === filterProject.value)
     }
@@ -125,6 +129,7 @@ export const useHistoryStore = defineStore('history', () => {
         mode: searchMode.value,
         limit: 30,
         project: filterProject.value || undefined,
+        source: filterSource.value || undefined,
       })
       searchResults.value = res.hits
       searchElapsed.value = res.elapsed_ms
@@ -143,6 +148,7 @@ export const useHistoryStore = defineStore('history', () => {
     allSessions,
     sessionsLoading,
     filterProject,
+    filterSource,
     filterBranch,
     filterDateFrom,
     filterDateTo,

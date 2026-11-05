@@ -1,4 +1,4 @@
-"""MCP server for unified Claude Code and Codex conversation history search.
+"""MCP server for unified Claude Code, Codex, Antigravity and OpenCode conversation history search.
 
 Replaces episodic-memory with a lightweight server backed by history.db.
 Exposes search, read, and list tools over stdio.
@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 
 from project_names import project_name
+from source_utils import normalize_source
 
 import numpy as np
 from fastmcp import FastMCP
@@ -45,7 +46,7 @@ DB_PATH = os.environ.get(
 mcp = FastMCP(
     "claude-history",
     instructions=(
-        "Search and read the user's past Claude Code and Codex conversations. "
+        "Search and read the user's past Claude Code, Codex, Antigravity and OpenCode conversations. "
         "Use 'search' to find relevant past discussions by topic. "
         "Use 'read' to read the full conversation of a specific session. "
         "Use 'list_sessions' to browse available sessions.\n\n"
@@ -59,7 +60,7 @@ mcp = FastMCP(
         "search for why it was done that way\n\n"
         "SEARCH TIPS:\n"
         "- Try 2-3 query variants (Chinese + English, different angles) for better recall\n"
-        "- Leave 'source' empty to search both agents, or set it to 'claude'/'codex'\n"
+        "- Leave 'source' empty to search all agents, or use 'claude', 'codex', 'antigravity' or 'opencode'\n"
         "- Use 'project' filter to narrow results when the topic is project-specific\n"
         "- After finding a relevant result, use 'read' to get the full conversation context"
     ),
@@ -121,14 +122,14 @@ def search(
     project: str | None = None,
     source: str | None = None,
 ) -> str:
-    """Search past Claude Code and Codex conversations.
+    """Search past Claude Code, Codex, Antigravity and OpenCode conversations.
 
     Args:
         query: Search query (Chinese or English)
         mode: "hybrid" (semantic + keyword, default), "fts" (keyword only, fast), or "dense" (semantic only)
         limit: Max results (default 10)
         project: Filter by project name substring
-        source: Optional source filter: "claude"/"cc" or "codex"
+        source: Optional source filter: "claude"/"cc", "codex", "antigravity"/"agy", or "opencode"
     """
     if (
         mode != "fts"
@@ -326,7 +327,7 @@ def list_sessions(
 
     Args:
         project: Filter by project name substring
-        source: Optional source filter: "claude"/"cc" or "codex"
+        source: Optional source filter: "claude"/"cc", "codex", "antigravity"/"agy", or "opencode"
         limit: Max sessions to list (default 20)
     """
     conn = _get_conn()
@@ -339,12 +340,11 @@ def list_sessions(
         conditions.append("s.project LIKE ?")
         params.append(f"%{project}%")
     if source:
-        normalized_source = (
-            "claude" if source.lower() in {"cc", "claude_code"} else source.lower()
-        )
-        if normalized_source not in {"claude", "codex"}:
+        try:
+            normalized_source = normalize_source(source)
+        except ValueError as exc:
             conn.close()
-            return "Invalid source. Use 'claude'/'cc' or 'codex'."
+            return str(exc)
         conditions.append("s.source = ?")
         params.append(normalized_source)
     if conditions:

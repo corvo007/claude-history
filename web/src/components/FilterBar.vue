@@ -6,6 +6,13 @@ const store = useHistoryStore()
 
 <template>
   <div class="filter-bar">
+    <select v-model="store.filterSource" aria-label="Conversation source">
+      <option value="">All agents</option>
+      <option value="claude">Claude Code</option>
+      <option value="codex">Codex</option>
+      <option value="antigravity">Antigravity</option>
+      <option value="opencode">OpenCode</option>
+    </select>
     <select v-model="store.filterProject">
       <option value="">All projects</option>
       <option v-for="p in store.projects" :key="p" :value="p">{{ p }}</option>

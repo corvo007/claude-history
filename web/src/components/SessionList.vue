@@ -47,6 +47,7 @@ function formatTime(ts: string | null): string {
           {{ store.filteredSessions[item.index].preview || '(no summary)' }}
         </div>
         <div class="session-meta">
+          <span>{{ store.filteredSessions[item.index].source }}</span>
           <span class="project-name">{{ store.filteredSessions[item.index].project_name }}</span>
           <span class="turns">{{ store.filteredSessions[item.index].turn_count }} turn(s)</span>
           <span v-if="store.filteredSessions[item.index].git_branch" class="branch">

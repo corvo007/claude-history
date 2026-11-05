@@ -1,5 +1,6 @@
 export interface Session {
   session_id: string
+  source: string
   project: string | null
   project_name: string
   start_time: string | null
@@ -38,6 +39,7 @@ export interface SearchHit {
   turn_id: number
   score: number
   session_id: string
+  source: string
   project_name: string
   timestamp: string | null
   turn_index: number
@@ -73,12 +75,14 @@ async function get<T>(path: string): Promise<T> {
 }
 
 export async function getSessions(params: {
+  source?: string
   project?: string
   branch?: string
   date_from?: string
   date_to?: string
 }): Promise<Session[]> {
   const qs = new URLSearchParams()
+  if (params.source) qs.set('source', params.source)
   if (params.project) qs.set('project', params.project)
   if (params.branch) qs.set('branch', params.branch)
   if (params.date_from) qs.set('date_from', params.date_from)
@@ -96,6 +100,7 @@ export async function search(req: {
   mode?: string
   limit?: number
   project?: string
+  source?: string
 }): Promise<SearchResponse> {
   const res = await fetch(BASE + '/api/search', {
     method: 'POST',

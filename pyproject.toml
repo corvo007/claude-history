@@ -1,7 +1,7 @@
 [project]
 name = "claude-history"
 version = "0.1.0"
-description = "Unified local search for Claude Code and Codex conversation history"
+description = "Unified local search for Claude Code, Codex, Antigravity and OpenCode conversation history"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
