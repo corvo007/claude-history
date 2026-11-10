@@ -137,6 +137,13 @@ uv run python clean.py --source-type codex --incremental        # optional singl
 
 The MCP server incrementally imports all available sources and updates its indexes on startup.
 
+The embedding model is not loaded in the MCP server. Every MCP server, `web.py` and `search.py` share one
+embedding service (`embed_service.py`). The first process that needs the model starts the service; it
+indexes and embeds queries for all of them, and exits after 10 minutes without requests
+(`CLAUDE_HISTORY_EMBEDDER_IDLE` seconds). So many open sessions hold one copy of BGE-M3, about 2–3 GB,
+instead of one copy each. If the service cannot start, search falls back to keyword results and says so.
+Its log is `embedder.log`.
+
 ### Antigravity and OpenCode history import
 
 The default cleaner and MCP startup import all four available agents into the same
@@ -359,6 +366,11 @@ uv run python clean.py --source-type codex --incremental        # 可选：只�
 | `list_sessions(project, limit, source)` | 浏览会话列表，可按来源过滤 |
 
 MCP server 启动时自动增量导入两种来源并更新索引，无需手动维护。
+
+MCP server 自己不加载嵌入模型。所有 MCP server、`web.py` 和 `search.py` 共用一个嵌入服务（`embed_service.py`）：
+第一个需要模型的进程负责启动它，之后由它统一做索引和查询向量；连续 10 分钟没有请求就退出（秒数可用
+`CLAUDE_HISTORY_EMBEDDER_IDLE` 调整）。所以开再多会话，内存里也只有一份 BGE-M3（约 2–3 GB），而不是每个会话
+各一份。服务起不来时，搜索退回关键词检索，并在结果里注明。日志在 `embedder.log`。
 
 ### 安装细节
 

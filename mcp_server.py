@@ -21,6 +21,8 @@ from source_utils import normalize_source
 
 import numpy as np
 from fastmcp import FastMCP
+from embed_service import embed_texts, index as index_in_service
+from process_utils import pid_is_running
 from search import format_tool_overview, has_complete_vectors, unified_search
 
 logger = logging.getLogger("claude-history")
@@ -87,23 +89,8 @@ def _has_vectors(conn: sqlite3.Connection) -> bool:
     return has_complete_vectors(conn)
 
 
-_embedder = None
-_embedder_lock = threading.Lock()
 _index_ready = threading.Event()
 _index_thread: threading.Thread | None = None
-
-
-def _get_embedder():
-    """Lazy-load embedder on first search that needs it."""
-    global _embedder
-    if _embedder is not None:
-        return _embedder
-
-    with _embedder_lock:
-        if _embedder is None:
-            from embed import create_embedder
-            _embedder = create_embedder()
-    return _embedder
 
 
 def _serialize_f32(vec: np.ndarray) -> bytes:
@@ -140,10 +127,16 @@ def search(
 
     conn = _get_conn()
 
+    # The model lives in the shared embedding service (embed_service.py), never in this process.
     embed_fn = None
+    note = ""
     if mode != "fts" and _has_vectors(conn):
-        embedder = _get_embedder()
-        embed_fn = lambda q: _serialize_f32(embedder.embed_one(q))
+        try:
+            vector = embed_texts([query])[0]
+            embed_fn = lambda _query: _serialize_f32(vector)
+        except Exception as exc:
+            logger.warning(f"semantic search unavailable, keyword results only: {exc}")
+            note = f"*Semantic search unavailable ({exc}); keyword results only.*\n\n"
 
     results = unified_search(
         conn,
@@ -157,7 +150,7 @@ def search(
 
     if not results:
         conn.close()
-        return "No results found."
+        return note + "No results found."
 
     lines = []
     for i, (tid, score, duplicate_count) in enumerate(results, 1):
@@ -207,7 +200,7 @@ def search(
         lines.append("")
 
     conn.close()
-    return "\n".join(lines)
+    return note + "\n".join(lines)
 
 
 @mcp.tool()
@@ -383,30 +376,6 @@ _LOCK_WAIT_TIMEOUT = 4 * 60 * 60
 _SEARCH_INDEX_WAIT_SECONDS = 5
 
 
-def _pid_is_running(pid: int | None) -> bool:
-    if not isinstance(pid, int) or pid <= 0:
-        return False
-    if os.name == "nt":
-        import ctypes
-        process_query_limited_information = 0x1000
-        handle = ctypes.windll.kernel32.OpenProcess(
-            process_query_limited_information,
-            False,
-            pid,
-        )
-        if not handle:
-            return False
-        ctypes.windll.kernel32.CloseHandle(handle)
-        return True
-    try:
-        os.kill(pid, 0)
-        return True
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-
-
 def _create_lock() -> bool:
     try:
         fd = os.open(_LOCK_FILE, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
@@ -426,7 +395,7 @@ def _acquire_lock() -> bool:
         lock_data = json.loads(_LOCK_FILE.read_text(encoding="utf-8"))
         old_pid = lock_data.get("pid")
         age = time.time() - lock_data.get("time", 0)
-        if _pid_is_running(old_pid):
+        if pid_is_running(old_pid):
             logger.info(f"indexing lock held by pid={old_pid} ({age:.0f}s ago), waiting")
             return False
         logger.info(
@@ -477,7 +446,7 @@ def _wait_for_lock_release() -> bool:
             lock_data = json.loads(raw_lock)
             old_pid = lock_data.get("pid")
             age = time.time() - lock_data.get("time", 0)
-            if not _pid_is_running(old_pid):
+            if not pid_is_running(old_pid):
                 if _LOCK_FILE.read_text(encoding="utf-8") == raw_lock:
                     _LOCK_FILE.unlink()
                     logger.info(
@@ -535,12 +504,9 @@ def _background_index():
         if not ok:
             return
 
-        from embed import update_index
-        update_index(
-            Path(DB_PATH),
-            trigger="auto",
-            embedder_factory=_get_embedder,
-        )
+        logger.info("Background indexing: embed (shared embedding service)...")
+        embedded = index_in_service(Path(DB_PATH), trigger="auto")
+        logger.info(f"embed: {embedded} chunks embedded")
     except subprocess.TimeoutExpired as e:
         logger.error(f"Background indexing timed out at step: {e.cmd}")
     except Exception as e:

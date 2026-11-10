@@ -4,7 +4,6 @@ import json
 import os
 import sqlite3
 import struct
-import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -18,6 +17,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from embed_service import embed_texts
 from search import has_complete_vectors, unified_search
 
 # ---------------------------------------------------------------------------
@@ -55,43 +55,6 @@ def get_db():
 
 def has_vectors(conn: sqlite3.Connection) -> bool:
     return has_complete_vectors(conn)
-
-
-# ---------------------------------------------------------------------------
-# Embedder singleton
-# ---------------------------------------------------------------------------
-
-_embedder = None
-_embedder_lock = threading.Lock()
-
-
-def _get_embedder():
-    global _embedder
-    if _embedder is None:
-        with _embedder_lock:
-            if _embedder is None:
-                venv = (
-                    Path(__file__).parent
-                    / ".venv"
-                    / "Lib"
-                    / "site-packages"
-                    / "nvidia"
-                )
-                for sub in [
-                    "cudnn/bin",
-                    "cublas/bin",
-                    "cuda_runtime/bin",
-                    "cuda_nvrtc/bin",
-                ]:
-                    dll_dir = venv / sub
-                    if dll_dir.is_dir():
-                        os.environ["PATH"] = (
-                            str(dll_dir) + os.pathsep + os.environ.get("PATH", "")
-                        )
-                from embed import create_embedder
-
-                _embedder = create_embedder()
-    return _embedder
 
 
 def _serialize_f32(vec: np.ndarray) -> bytes:
@@ -403,9 +366,10 @@ def do_search(req: SearchRequest, conn=Depends(get_db)) -> SearchResponse:
 
     embed_fn = None
     if req.mode != "fts" and has_vectors(conn):
+        # The model lives in the shared embedding service (embed_service.py), never in this process.
         try:
-            embedder = _get_embedder()
-            embed_fn = lambda q: _serialize_f32(embedder.embed_one(q))
+            vector = embed_texts([req.query])[0]
+            embed_fn = lambda _query: _serialize_f32(vector)
         except Exception:
             mode_used = "fts"
     else:

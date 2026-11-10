@@ -23,6 +23,9 @@ Thumbs.db
 # Runtime state and logs
 *.log
 indexing.lock
+embedder.json
+embedder.tmp
+embedder.spawn.lock
 history.db-*
 .coreml-cache/
 

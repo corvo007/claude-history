@@ -33,7 +33,7 @@ class McpIndexLockTests(unittest.TestCase):
         self._write_old_lock()
         with patch.object(
             mcp_server,
-            "_pid_is_running",
+            "pid_is_running",
             return_value=True,
         ):
             self.assertFalse(mcp_server._acquire_lock())
@@ -49,7 +49,7 @@ class McpIndexLockTests(unittest.TestCase):
         self._write_old_lock()
         with patch.object(
             mcp_server,
-            "_pid_is_running",
+            "pid_is_running",
             return_value=False,
         ):
             self.assertTrue(mcp_server._acquire_lock())

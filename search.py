@@ -748,9 +748,8 @@ def main():
 
         embed_fn = None
         if args.mode in ("hybrid", "dense") and has_vec:
-            from embed import create_embedder
-            embedder = create_embedder()
-            embed_fn = lambda q: serialize_f32(embedder.embed_one(q))
+            from embed_service import embed_texts
+            embed_fn = lambda q: serialize_f32(embed_texts([q])[0])
         elif not has_vec and args.mode != "fts":
             print("Warning: no embeddings found, falling back to FTS search.", file=sys.stderr)
 
