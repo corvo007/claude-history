@@ -89,10 +89,6 @@ def _has_vectors(conn: sqlite3.Connection) -> bool:
     return has_complete_vectors(conn)
 
 
-_index_ready = threading.Event()
-_index_thread: threading.Thread | None = None
-
-
 def _serialize_f32(vec: np.ndarray) -> bytes:
     return struct.pack(f"{len(vec)}f", *vec)
 
@@ -118,13 +114,9 @@ def search(
         project: Filter by project name substring
         source: Optional source filter: "claude"/"cc", "codex", "antigravity"/"agy", or "opencode"
     """
-    if (
-        mode != "fts"
-        and _index_thread is not None
-        and not _index_ready.wait(timeout=_SEARCH_INDEX_WAIT_SECONDS)
-    ):
-        logger.warning("Timed out waiting for background indexing; searching existing vectors")
-
+    # No waiting for the startup indexer: a run takes 30-90 s, so waiting only added a fixed delay
+    # to every search in that window. Search what is committed; the indexer commits as it goes.
+    started = time.perf_counter()
     conn = _get_conn()
 
     # The model lives in the shared embedding service (embed_service.py), never in this process.
@@ -200,6 +192,10 @@ def search(
         lines.append("")
 
     conn.close()
+    logger.info(
+        f"search mode={mode} project={project!r} source={source!r} "
+        f"results={len(results)} in {time.perf_counter() - started:.2f}s"
+    )
     return note + "\n".join(lines)
 
 
@@ -373,7 +369,6 @@ def list_sessions(
 
 _LOCK_FILE = Path(__file__).parent / "indexing.lock"
 _LOCK_WAIT_TIMEOUT = 4 * 60 * 60
-_SEARCH_INDEX_WAIT_SECONDS = 5
 
 
 def _create_lock() -> bool:
@@ -487,7 +482,6 @@ def _background_index():
         removed_stale_lock = _wait_for_lock_release()
         acquired = removed_stale_lock and _acquire_lock()
         if not acquired:
-            _index_ready.set()
             return
 
     project_dir = Path(__file__).parent
@@ -513,7 +507,6 @@ def _background_index():
         logger.error(f"Background indexing failed: {e}", exc_info=True)
     finally:
         _release_lock()
-        _index_ready.set()
 
 
 # ---------------------------------------------------------------------------
@@ -522,7 +515,6 @@ def _background_index():
 
 if __name__ == "__main__":
     # Start background indexing (non-blocking)
-    _index_thread = threading.Thread(target=_background_index, daemon=True)
-    _index_thread.start()
+    threading.Thread(target=_background_index, daemon=True).start()
 
     mcp.run(transport="stdio")

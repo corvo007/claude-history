@@ -7,7 +7,7 @@ from clean import init_db, mark_dense_index_stale, write_session
 
 
 class SchemaMigrationTests(unittest.TestCase):
-    def test_writing_searchable_data_invalidates_dense_completion(self):
+    def test_writing_searchable_data_keeps_dense_search_available(self):
         with tempfile.TemporaryDirectory() as temp:
             db = Path(temp) / "current-history.db"
             conn = init_db(db)
@@ -53,7 +53,8 @@ class SchemaMigrationTests(unittest.TestCase):
             finally:
                 conn.close()
 
-            self.assertEqual(dense_complete, "0")
+            # New turns are found by FTS until embedded; existing vectors stay searchable.
+            self.assertEqual(dense_complete, "1")
 
     def test_adds_source_columns_before_creating_source_index(self):
         with tempfile.TemporaryDirectory() as temp:

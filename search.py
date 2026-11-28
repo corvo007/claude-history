@@ -6,6 +6,7 @@ FTS5 keyword matching for best retrieval quality.
 
 import argparse
 import hashlib
+import logging
 import os
 import sqlite3
 import struct
@@ -15,6 +16,7 @@ from pathlib import Path
 
 from project_names import project_name
 from source_utils import SOURCES, SOURCE_ALIASES, normalize_source
+import vector_cache
 
 # Fix Windows terminal encoding
 if sys.platform == "win32":
@@ -90,23 +92,54 @@ def _session_filter(project, source):
     return " AND ".join(conditions), params
 
 
+def _search_vector_cache(conn, query_vec: bytes, document_limit: int, condition: str, params: list):
+    """Exact KNN over the memory-mapped vector copy (see vector_cache.py); None means use sqlite-vec."""
+    try:
+        query = np.frombuffer(query_vec, dtype=np.float32)
+        opened = vector_cache.open_reader(conn, len(query))
+        if opened is None:
+            return None
+        reader, rows = opened
+        allowed = None
+        if condition:
+            # Sessions first: with a LIKE filter SQLite otherwise scans every search document.
+            allowed = np.fromiter(
+                (row[0] for row in conn.execute(
+                    "SELECT d.id FROM sessions s "
+                    "CROSS JOIN turns t ON t.session_id=s.session_id "
+                    "CROSS JOIN search_documents d ON d.turn_id=t.id "
+                    f"WHERE {condition}",
+                    params,
+                )),
+                dtype=np.int64,
+            )
+        return reader.knn(query, document_limit, rows, allowed)
+    except Exception:
+        logging.getLogger("claude-history.search").warning(
+            "vector cache unavailable, using sqlite-vec", exc_info=True
+        )
+        return None
+
+
 def search_dense(conn: sqlite3.Connection, query_vec: bytes, limit: int = 20, *, project=None, source=None) -> list[tuple]:
     """Search field chunks and collapse each turn to its best distance."""
     document_limit = min(max(limit * 20, 200), 5_000)
     condition, params = _session_filter(project, source)
-    restriction = (
-        "AND document_id IN (SELECT d.id FROM search_documents d "
-        "JOIN turns t ON t.id=d.turn_id JOIN sessions s ON s.session_id=t.session_id "
-        f"WHERE {condition})" if condition else ""
-    )
-    document_rows = conn.execute(f"""
-        SELECT document_id, distance
-        FROM vec_documents
-        WHERE embedding MATCH ?
-        {restriction}
-        ORDER BY distance
-        LIMIT ?
-    """, (query_vec, *params, document_limit)).fetchall()
+    document_rows = _search_vector_cache(conn, query_vec, document_limit, condition, params)
+    if document_rows is None:
+        restriction = (
+            "AND document_id IN (SELECT d.id FROM search_documents d "
+            "JOIN turns t ON t.id=d.turn_id JOIN sessions s ON s.session_id=t.session_id "
+            f"WHERE {condition})" if condition else ""
+        )
+        document_rows = conn.execute(f"""
+            SELECT document_id, distance
+            FROM vec_documents
+            WHERE embedding MATCH ?
+            {restriction}
+            ORDER BY distance
+            LIMIT ?
+        """, (query_vec, *params, document_limit)).fetchall()
     if not document_rows:
         return []
 
@@ -139,8 +172,10 @@ def search_fts(conn: sqlite3.Connection, query: str, limit: int = 20, *, project
     # Wrap in quotes to treat as phrase, escape internal quotes
     safe_query = '"' + query.replace('"', '""') + '"'
     condition, params = _session_filter(project, source)
+    # "+rowid" keeps the filter out of FTS5's xBestIndex. Offered "rowid IN (...)", FTS5 runs
+    # the MATCH once per allowed turn, which is 10-20x slower than matching once and filtering.
     restriction = (
-        "AND rowid IN (SELECT t.id FROM turns t "
+        "AND +rowid IN (SELECT t.id FROM turns t "
         f"JOIN sessions s ON s.session_id=t.session_id WHERE {condition})"
         if condition else ""
     )

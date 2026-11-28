@@ -21,6 +21,7 @@ import time
 from pathlib import Path
 
 from project_names import project_name
+import vector_cache
 
 _log_file = Path(__file__).parent / "indexing.log"
 _fh = logging.FileHandler(_log_file, encoding="utf-8")
@@ -559,6 +560,13 @@ def mark_dense_index_complete(
     conn: sqlite3.Connection,
     complete: bool,
 ) -> None:
+    """Show or hide dense search.
+
+    '1' means vec_documents is one coherent vector space for the current projection and model.
+    It stays '1' while an incremental run embeds new documents (they are found by FTS until
+    their vectors land); only a rebuild (new projection, new model dimension, first build)
+    sets '0' until it finishes.
+    """
     conn.executescript(DOCUMENT_SCHEMA_SQL)
     conn.execute(
         "INSERT INTO index_meta(key, value) VALUES "
@@ -753,6 +761,7 @@ def init_vec(conn: sqlite3.Connection, dim: int):
                     _status("  Dropping old vectors and re-embedding...")
                     conn.execute("DROP TABLE vec_documents")
                     conn.commit()
+                    _drop_vector_cache(conn)
 
     conn.executescript(make_vec_schema_sql(dim))
 
@@ -764,6 +773,26 @@ def existing_vector_dim(conn: sqlite3.Connection) -> int | None:
         "SELECT embedding FROM vec_documents LIMIT 1"
     ).fetchone()
     return len(row[0]) // 4 if row else None
+
+
+def _drop_vector_cache(conn: sqlite3.Connection) -> None:
+    db_path = vector_cache.main_db_path(conn)
+    if db_path is not None:
+        vector_cache.drop(conn, db_path)
+
+
+def refresh_vector_cache(conn: sqlite3.Connection) -> None:
+    """Bring the memory-mapped vector copy used by search in line with vec_documents."""
+    db_path = vector_cache.main_db_path(conn)
+    if db_path is None:
+        return
+    try:
+        t0 = time.time()
+        stats = vector_cache.reconcile(conn, db_path, existing_vector_dim(conn), status=_status)
+        _logger.info(f"vector cache refreshed in {time.time() - t0:.1f}s: {stats}")
+    except Exception:
+        conn.rollback()
+        _logger.warning("vector cache refresh failed; dense search falls back to sqlite-vec", exc_info=True)
 
 
 def clean_orphan_vectors(conn: sqlite3.Connection) -> int:
@@ -860,9 +889,12 @@ def prepare_document_projection(conn: sqlite3.Connection) -> tuple[int, bool]:
             conn.execute("DROP TABLE vec_documents")
         conn.execute("DELETE FROM search_documents")
         conn.commit()
+        _drop_vector_cache(conn)
 
     inserted = populate_search_documents(conn)
-    if changed or inserted:
+    # Only a new projection invalidates the existing vectors. Newly projected documents just lack
+    # vectors until this run embeds them; FTS covers them meanwhile.
+    if changed:
         mark_dense_index_complete(conn, False)
     conn.execute(
         "INSERT INTO index_meta(key, value) VALUES "
@@ -916,12 +948,15 @@ def update_index(
         current_dim is None or current_dim == target_dim
     ):
         mark_dense_index_complete(conn, True)
+        refresh_vector_cache(conn)
         _logger.info(f"DONE trigger={trigger} all_embedded=true")
         _status("All documents already embedded.")
         conn.close()
         return 0
 
-    mark_dense_index_complete(conn, False)
+    if current_dim != target_dim:
+        # No vectors yet, or init_vec is about to drop them for a model with another dimension.
+        mark_dense_index_complete(conn, False)
     _logger.info("loading embedder model...")
     factory = embedder_factory or (lambda: create_embedder(force_cpu=force_cpu))
     embedder = factory()
@@ -937,6 +972,7 @@ def update_index(
     total = count_unembedded_documents(conn)
     if total == 0:
         mark_dense_index_complete(conn, True)
+        refresh_vector_cache(conn)
         _logger.info(f"DONE trigger={trigger} all_embedded=true")
         _status("All documents already embedded.")
         conn.close()
@@ -949,6 +985,7 @@ def update_index(
     t0 = time.time()
     done = 0
     last_document_id = 0
+    cache_db_path = vector_cache.main_db_path(conn)
     batches_done = 0
     report_every = max(1, 1_024 // batch_size)
     while True:
@@ -971,6 +1008,11 @@ def update_index(
                 "VALUES (?, ?)",
                 (document_id, serialize_f32(embedding)),
             )
+        try:
+            # Same transaction as the vectors: readers only trust committed cache rows.
+            vector_cache.append(conn, cache_db_path, document_ids, embeddings)
+        except Exception:
+            _logger.warning("vector cache append failed; refresh will backfill", exc_info=True)
 
         conn.commit()
 
@@ -1002,6 +1044,7 @@ def update_index(
         conn.commit()
 
     mark_dense_index_complete(conn, True)
+    refresh_vector_cache(conn)
 
     db_size = db_path.stat().st_size
     _status(f"Database: {db_path} ({db_size:,} bytes / {db_size/1024/1024:.1f} MB)")

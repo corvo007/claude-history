@@ -525,7 +525,7 @@ def init_db(db_path: Path) -> sqlite3.Connection:
 
 
 def mark_dense_index_stale(conn: sqlite3.Connection) -> None:
-    """Atomically hide dense vectors when searchable source data changes."""
+    """Hide dense vectors until the next embed run; used by the legacy tool_kind migration."""
     conn.execute(
         "CREATE TABLE IF NOT EXISTS index_meta ("
         "key TEXT PRIMARY KEY, value TEXT NOT NULL)"
@@ -543,7 +543,9 @@ def write_session(conn: sqlite3.Connection, data: dict):
     if not session_id:
         return
 
-    mark_dense_index_stale(conn)
+    # Writing a session does not hide dense search: the replaced turns' search documents are
+    # deleted below, so their old vectors are dropped at query time, and the new turns are found
+    # by FTS until the embed step gives them vectors.
 
     # Upsert session
     conn.execute(
@@ -971,7 +973,6 @@ def main():
                         "SELECT id FROM turns WHERE session_id=?", (sid,)
                     ).fetchall()]
                     if old_ids:
-                        mark_dense_index_stale(conn)
                         ph = ",".join("?" * len(old_ids))
                         conn.execute(f"DELETE FROM tool_calls WHERE turn_id IN ({ph})", old_ids)
                         has_documents = conn.execute(

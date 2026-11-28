@@ -153,22 +153,55 @@ def index(db_path: Path, trigger: str) -> int:
 # Service
 # ---------------------------------------------------------------------------
 
-class _Serialized:
-    """The service's embedder, one model call at a time: index and query requests share it."""
+INDEX_SLICE = 8  # texts per model call for the indexer (~0.3 s on MPS; 32 took ~1-2 s for ~9% more throughput)
 
-    def __init__(self, embedder, lock: threading.Lock):
+
+class _Serialized:
+    """The service's embedder, one model call at a time: index and query requests share it.
+
+    The indexer's batches run as slices of INDEX_SLICE texts, and a waiting query always goes
+    before the next slice, so a search during indexing waits for at most one slice instead of
+    for whole batches.
+    """
+
+    def __init__(self, embedder):
         self._embedder = embedder
-        self._lock = lock
+        self._cond = threading.Condition()
+        self._busy = False
+        self._queries_waiting = 0
 
     def __getattr__(self, name):
         return getattr(self._embedder, name)
 
+    def _call(self, texts: list[str], *, query: bool) -> np.ndarray:
+        with self._cond:
+            self._queries_waiting += query
+            try:
+                while self._busy or (not query and self._queries_waiting):
+                    self._cond.wait()
+            finally:
+                self._queries_waiting -= query
+            self._busy = True
+        try:
+            return np.asarray(self._embedder.embed_batch(texts), dtype=np.float32)
+        finally:
+            with self._cond:
+                self._busy = False
+                self._cond.notify_all()
+
+    def embed_query(self, texts: list[str]) -> np.ndarray:
+        return self._call(texts, query=True)
+
     def embed_batch(self, texts: list[str]) -> np.ndarray:
-        with self._lock:
-            return self._embedder.embed_batch(texts)
+        """The indexer's entry point (embed.update_index calls it through embedder_factory)."""
+        slices = [
+            self._call(texts[start:start + INDEX_SLICE], query=False)
+            for start in range(0, len(texts), INDEX_SLICE)
+        ]
+        return np.concatenate(slices) if slices else np.empty((0, self._embedder.dim), dtype=np.float32)
 
     def embed_one(self, text: str) -> np.ndarray:
-        return self.embed_batch([text])[0]
+        return self.embed_query([text])[0]
 
 
 def serve() -> None:
@@ -180,7 +213,7 @@ def serve() -> None:
         from embed import create_embedder, update_index
 
         t0 = time.time()
-        embedder = _Serialized(create_embedder(), threading.Lock())
+        embedder = _Serialized(create_embedder())
         logger.info(f"model ready in {time.time() - t0:.1f}s, dim={embedder.dim}")
         token = secrets.token_hex(16)
         index_lock = threading.Lock()
@@ -196,7 +229,7 @@ def serve() -> None:
                     if request.get("token") != token:
                         reply = {"ok": False, "error": "bad token"}
                     elif request.get("op") == "embed":
-                        vectors = embedder.embed_batch(request["texts"]).astype(np.float32)
+                        vectors = embedder.embed_query(request["texts"])
                         reply = {
                             "ok": True,
                             "dim": int(vectors.shape[1]),
