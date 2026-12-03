@@ -23,7 +23,12 @@ import numpy as np
 from fastmcp import FastMCP
 from embed_service import embed_texts, index as index_in_service
 from process_utils import pid_is_running
-from search import format_tool_overview, has_complete_vectors, unified_search
+from search import (
+    find_sessions,
+    format_tool_overview,
+    has_complete_vectors,
+    unified_search,
+)
 
 logger = logging.getLogger("claude-history")
 _log_file = Path(__file__).parent / "mcp_server.log"
@@ -183,7 +188,7 @@ def search(
         )
         lines.append(
             f"### Result {i} — [{result_source}/{proj_name}] {date} "
-            f"(session {sid[:8]}… turn {turn_idx}{duplicate_note})"
+            f"(session `{sid}` turn {turn_idx}{duplicate_note})"
         )
         if tool_str:
             lines.append(f"**Tools ({tool_count}):** {tool_str}")
@@ -209,7 +214,8 @@ def read(
     """Read turns from a specific conversation session.
 
     Args:
-        session: Session ID or substring to match
+        session: Full session ID as printed by search or list_sessions
+                 (a unique substring also works)
         offset: Start from this turn index (default 0)
         limit: Number of turns to read (default 20)
         verbose: Return full thinking and agent prompt/result text. Keep limit
@@ -217,11 +223,7 @@ def read(
     """
     conn = _get_conn()
 
-    sessions = conn.execute(
-        "SELECT session_id, source, project, start_time, end_time "
-        "FROM sessions WHERE session_id LIKE ?",
-        (f"%{session}%",),
-    ).fetchall()
+    sessions = find_sessions(conn, session)
 
     if not sessions:
         conn.close()
@@ -355,7 +357,7 @@ def list_sessions(
         proj_name = Path(proj).name if proj else "?"
         date = start[:10] if start else "?"
         lines.append(
-            f"| `{sid[:12]}…` | {result_source} | "
+            f"| `{sid}` | {result_source} | "
             f"{proj_name} | {date} | {turns} |"
         )
 

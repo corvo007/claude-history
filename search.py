@@ -539,7 +539,7 @@ def format_results(conn: sqlite3.Connection, results: list[tuple], verbose: bool
         )
         lines.append(
             f"#{i}  score={score:.4f}  [{source}/{project_label}] {date}  "
-            f"session={session_id[:8]}... turn={turn_index}{duplicate_note}"
+            f"session={session_id} turn={turn_index}{duplicate_note}"
         )
         if tool_names:
             lines.append(f"  Tools: {tool_names}")
@@ -569,14 +569,36 @@ def format_results(conn: sqlite3.Connection, results: list[tuple], verbose: bool
 # Main
 # ---------------------------------------------------------------------------
 
+def find_sessions(conn: sqlite3.Connection, session_ref: str) -> list[tuple]:
+    """Resolve a session reference to (session_id, source, project, start, end) rows.
+
+    Accepts a full session ID or any substring of one. Surrounding backticks
+    and a trailing ellipsis (as older output printed shortened IDs) are
+    ignored. An exact ID match wins over substring matches.
+    """
+    ref = session_ref.strip().strip("`").strip()
+    for suffix in ("…", "..."):
+        if ref.endswith(suffix):
+            ref = ref[: -len(suffix)].rstrip()
+    if not ref:
+        return []
+    columns = "session_id, source, project, start_time, end_time"
+    exact = conn.execute(
+        f"SELECT {columns} FROM sessions WHERE session_id = ?",
+        (ref,),
+    ).fetchall()
+    if exact:
+        return exact
+    return conn.execute(
+        f"SELECT {columns} FROM sessions WHERE instr(session_id, ?) > 0 "
+        "ORDER BY start_time DESC",
+        (ref,),
+    ).fetchall()
+
+
 def read_session(conn: sqlite3.Connection, session_id: str, offset: int = 0, limit: int = 20, verbose: bool = False) -> str:
     """Read turns from a specific session."""
-    # Find matching session (support substring match)
-    sessions = conn.execute(
-        "SELECT session_id, source, project, start_time, end_time "
-        "FROM sessions WHERE session_id LIKE ?",
-        (f"%{session_id}%",),
-    ).fetchall()
+    sessions = find_sessions(conn, session_id)
 
     if not sessions:
         return f"No session found matching '{session_id}'"
@@ -759,8 +781,8 @@ def main():
             proj_name = Path(proj).name if proj else "?"
             date = start[:10] if start else "?"
             print(
-                f"  {sid[:12]}...  {turns:4d} turns  "
-                f"[{source}/{proj_name:20s}]  {date}"
+                f"  {sid}  {turns:4d} turns  "
+                f"[{source}/{proj_name}]  {date}"
             )
         print(f"\n{len(rows)} sessions")
 
