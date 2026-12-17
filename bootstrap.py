@@ -13,8 +13,11 @@ from pathlib import Path
 
 PROJECT_DIR = Path(__file__).parent.resolve()
 VENV_DIR = PROJECT_DIR / ".venv"
-VENV_PYTHON = VENV_DIR / ("Scripts" if sys.platform == "win32" else "bin") / "python"
-VENV_PIP = VENV_DIR / ("Scripts" if sys.platform == "win32" else "bin") / "pip"
+VENV_PYTHON = (
+    VENV_DIR / "Scripts" / "python.exe"
+    if sys.platform == "win32"
+    else VENV_DIR / "bin" / "python"
+)
 
 
 def _has_command(name: str) -> bool:
@@ -66,6 +69,8 @@ def main():
 
     # Run target script with venv python
     target = sys.argv[1:]
+    if sys.platform == "win32":
+        sys.exit(subprocess.call([str(VENV_PYTHON)] + target))
     os.execv(str(VENV_PYTHON), [str(VENV_PYTHON)] + target)
 
 

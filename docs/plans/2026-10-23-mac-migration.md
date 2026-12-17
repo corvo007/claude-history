@@ -4,15 +4,15 @@
 
 ## 目标
 
-把 claude-history 从 Windows（`D:\onedrive\codelab\claude-history`，OneDrive 工作树，比 GitHub `corvo007/claude-history` 新：Codex 适配器等均未提交）搬到 Mac `~/claude-history`。Windows 的全部对话一次性并入数据库作为冻结的历史；Mac 作为活跃端，沿用"MCP 启动时后台增量索引"的机制。
+把 claude-history 从 Windows（`D:\projects\claude-history`，比 GitHub `corvo007/claude-history` 新：Codex 适配器等均未提交）搬到 Mac `~/claude-history`。Windows 的全部对话一次性并入数据库作为冻结的历史；Mac 作为活跃端，沿用"MCP 启动时后台增量索引"的机制。
 
 ## 数据来源与完整性核对
 
 | 来源 | 位置 | 处理 |
 |------|------|------|
 | Windows `history.db` | OneDrive 工作树 | 直接复用（1.8 GB，1,173 Claude + 553 Codex 会话，全部带 summary，21.4 万块全部已嵌入） |
-| Windows Claude 原始转录 | `/Volumes/Game/onedrive/claude-config/user/transcripts/<project>/*.jsonl`（`sync-user-config.ps1` 的 robocopy 副本；`C:\Users\oscar\.claude\projects` 本身已被清理） | 与 DB 按 session_id 比对：664 个文件不在 DB → 导入后新增 21 个会话 / 236 轮（其余是空会话或续接会话，内部 sessionId 已在库内）；703 个"文件末尾时间晚于 end_time"抽样全为误报（末尾是 system/summary 记录） |
-| Windows Codex rollouts | `/Volumes/Win11/Users/oscar/.codex/sessions`（573 个） | 27 个不在 DB → 新增 16 会话 / 68 轮；state 库从 NTFS 只读挂载复制一份再传 `--codex-state-db` |
+| Windows Claude 原始转录 | `/Volumes/<backup>/claude-config/user/transcripts/<project>/*.jsonl`（robocopy 副本；`C:\Users\<user>\.claude\projects` 本身已被清理） | 与 DB 按 session_id 比对：664 个文件不在 DB → 导入后新增 21 个会话 / 236 轮（其余是空会话或续接会话，内部 sessionId 已在库内）；703 个"文件末尾时间晚于 end_time"抽样全为误报（末尾是 system/summary 记录） |
+| Windows Codex rollouts | `/Volumes/Win11/Users/<user>/.codex/sessions`（573 个） | 27 个不在 DB → 新增 16 会话 / 68 轮；state 库从 NTFS 只读挂载复制一份再传 `--codex-state-db` |
 | Mac Claude / Codex | `~/.claude/projects`、`~/.codex/sessions` | `clean.py --incremental` 默认路径：98 会话 / 1,051 轮 |
 
 补导入时用临时目录放符号链接（保持原目录结构）作为 `--source` / `--codex-source`，完成后 `UPDATE sessions SET source_path = replace(...)` 改回真实路径，并删除临时路径的 `sync_state` 行。
@@ -46,7 +46,7 @@ Mac 无 CUDA，原代码会落到 CPU jina-v2-base-zh（768d）并丢弃 Windows
 **前几轮对比全部是方法错误，Windows 向量没有问题。**
 
 1. 第一轮 0.957：用了裸正文，而嵌入输入是 `render_document_text()` 生成的 `[source/project] [date] [field]\n` + 正文。
-2. 第二轮 0.98（短文本偏差最大，当时误判为"CUDA fp16 批内 padding 泄漏"）：前缀里的项目名由 `Path(project).name` 得到，Windows 路径 `D:\onedrive\codelab\paper-qa-ui` 在 macOS 的 POSIX `Path` 下反斜杠不是分隔符，项目名变成整条路径。前缀长了约 9 个 token，短文本里前缀占比最大，所以偏得最远——和 padding 泄漏的表征一模一样。
+2. 第二轮 0.98（短文本偏差最大，当时误判为"CUDA fp16 批内 padding 泄漏"）：前缀里的项目名由 `Path(project).name` 得到，Windows 路径 `D:\projects\myapp` 在 macOS 的 POSIX `Path` 下反斜杠不是分隔符，项目名变成整条路径。前缀长了约 9 个 token，短文本里前缀占比最大，所以偏得最远——和 padding 泄漏的表征一模一样。
 3. 用 `PureWindowsPath` 取项目名后：MPS 向量 vs Windows 存量向量，64 条样本 **min 0.9996 / mean 1.0000**。同一 ONNX 文件在 Mac CPU EP、torch MPS、torch fp32 CPU 三条路线互相一致（0.9997+），现在也与 Windows 一致。
 
 同一个 bug 还会让 Mac 上的 tokenizer 精化预算少 9 个 token，把贴着 512 上限的块再切出一个约 9 token 的尾巴：第一次全量重算启动时就多出 106,044 个块（91% ≤ 16 token），这也是发现问题的入口。hotchpotch 与 BAAI 两份 tokenizer.json 在 1,500 个块上计数完全相同，不是 tokenizer 的问题。

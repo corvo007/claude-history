@@ -15,7 +15,11 @@ import sys
 from pathlib import Path
 
 PROJECT_DIR = Path(__file__).parent.resolve()
-VENV_PYTHON = PROJECT_DIR / ".venv" / ("Scripts" if sys.platform == "win32" else "bin") / "python"
+VENV_PYTHON = (
+    PROJECT_DIR / ".venv" / "Scripts" / "python.exe"
+    if sys.platform == "win32"
+    else PROJECT_DIR / ".venv" / "bin" / "python"
+)
 DB_PATH = PROJECT_DIR / "history.db"
 
 

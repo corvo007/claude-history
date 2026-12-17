@@ -1,9 +1,20 @@
 [project]
 name = "claude-history"
 version = "0.1.0"
-description = "Unified local search for Claude Code, Codex, Antigravity and OpenCode conversation history"
+description = "Unified local hybrid search for 10 AI coding agents (Claude Code, Codex, Antigravity, OpenCode, Gemini CLI, Cursor, GitHub Copilot, Cline, Roo Code, Kilo Code)"
 readme = "README.md"
+license = { text = "MIT" }
 requires-python = ">=3.12"
+keywords = [
+    "claude-code",
+    "codex",
+    "antigravity",
+    "opencode",
+    "mcp",
+    "conversation-history",
+    "hybrid-search",
+    "sqlite-vec",
+]
 dependencies = [
     "fastembed>=0.8.0",
     "fastmcp>=3.2.4",
@@ -11,6 +22,11 @@ dependencies = [
     "fastapi>=0.115.0",
     "uvicorn[standard]>=0.32.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/corvo007/claude-history"
+Repository = "https://github.com/corvo007/claude-history"
+Issues = "https://github.com/corvo007/claude-history/issues"
 
 [project.optional-dependencies]
 gpu = [
