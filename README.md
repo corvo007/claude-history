@@ -230,9 +230,10 @@ turns_fts        -- 每轮一行的多字段 FTS5 索引
 
 更多架构与设计演进记录见 [docs/plans/](docs/plans/)（可从[设计文档](docs/plans/2026-04-16-claude-history-cleaner.md)开始）。
 
-### 开源协议
+### 社区与开源协议
 
-[MIT](LICENSE)
+- 社区交流与反馈：[LINUX DO](https://linux.do)
+- 开源协议：[MIT](LICENSE)
 
 ---
 
@@ -462,6 +463,7 @@ turns_fts        -- multi-field FTS5 index, one row per turn
 
 Further architecture notes are in [docs/plans/](docs/plans/) (start with the [design doc](docs/plans/2026-04-16-design-doc-en.md)).
 
-### License
+### Community & License
 
-[MIT](LICENSE)
+- Community discussion: [LINUX DO](https://linux.do)
+- License: [MIT](LICENSE)
