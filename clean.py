@@ -29,6 +29,20 @@ from antigravity_source import (
     load_conversation_metadata,
     process_antigravity_database,
 )
+from cline_source import (
+    CLINE_ORIGINATORS,
+    default_cline_roots,
+    discover_cline_tasks,
+    load_task_history_index,
+    process_cline_file,
+)
+from copilot_source import (
+    default_vscode_user_dirs,
+    discover_copilot_sessions,
+    process_copilot_file,
+)
+from cursor_source import CURSOR_STATE_DB, process_cursor_database
+from gemini_source import GEMINI_TMP_DIR, discover_gemini_sessions, process_gemini_file
 from opencode_source import OPENCODE_DB, process_opencode_database
 from source_utils import SOURCES, fingerprint
 from tool_normalization import (
@@ -779,6 +793,30 @@ def main():
         help=f"Antigravity conversation database directory (default: {ANTIGRAVITY_CONVERSATIONS_DIR})",
     )
     parser.add_argument(
+        "--gemini-source", type=Path, default=GEMINI_TMP_DIR,
+        help=f"Gemini CLI tmp directory (default: {GEMINI_TMP_DIR})",
+    )
+    parser.add_argument(
+        "--cursor-db", type=Path, default=CURSOR_STATE_DB,
+        help=f"Cursor global state.vscdb path (default: {CURSOR_STATE_DB})",
+    )
+    parser.add_argument(
+        "--copilot-source", type=Path, default=None,
+        help="VS Code User dir or chatSessions dir for GitHub Copilot Chat (default: auto-detect)",
+    )
+    parser.add_argument(
+        "--cline-source", type=Path, default=None,
+        help="Cline globalStorage extension directory (default: auto-detect across IDEs)",
+    )
+    parser.add_argument(
+        "--roo-source", type=Path, default=None,
+        help="Roo Code globalStorage extension directory (default: auto-detect across IDEs)",
+    )
+    parser.add_argument(
+        "--kilo-source", type=Path, default=None,
+        help="Kilo Code globalStorage extension directory (default: auto-detect across IDEs)",
+    )
+    parser.add_argument(
         "--db", type=Path, default=Path("history.db"),
         help="Output database path (default: ./history.db)",
     )
@@ -876,6 +914,45 @@ def main():
             database_sources.extend(("antigravity", p) for p in sorted(args.antigravity_source.glob("*.db")))
         elif args.source_type == "antigravity":
             parser.error(f"Antigravity conversation directory not found: {args.antigravity_source}")
+    if args.source_type in {"all", "cursor"}:
+        if args.cursor_db.is_file():
+            database_sources.append(("cursor", args.cursor_db))
+        elif args.source_type == "cursor":
+            parser.error(f"Cursor state.vscdb not found: {args.cursor_db}")
+
+    if args.source_type in {"all", "gemini"}:
+        if args.gemini_source.is_dir():
+            gemini_files = discover_gemini_sessions(args.gemini_source)
+            source_files.extend(("gemini", p) for p in gemini_files)
+            if gemini_files:
+                print(f"Found {len(gemini_files)} Gemini CLI session files")
+        elif args.source_type == "gemini":
+            parser.error(f"Gemini CLI directory not found: {args.gemini_source}")
+
+    if args.source_type in {"all", "copilot"}:
+        copilot_roots = [args.copilot_source] if args.copilot_source else default_vscode_user_dirs()
+        copilot_files = discover_copilot_sessions(copilot_roots)
+        if copilot_files:
+            source_files.extend(("copilot", p) for p in copilot_files)
+            print(f"Found {len(copilot_files)} GitHub Copilot Chat session files")
+        elif args.source_type == "copilot":
+            parser.error(f"GitHub Copilot Chat sessions not found under: {copilot_roots}")
+
+    cline_history_indices: dict[str, dict[str, dict]] = {}
+    for cline_src, arg_path in (
+        ("cline", args.cline_source),
+        ("roo", args.roo_source),
+        ("kilo", args.kilo_source),
+    ):
+        if args.source_type in {"all", cline_src}:
+            roots = [arg_path] if arg_path else default_cline_roots(cline_src)
+            task_files = discover_cline_tasks(roots)
+            if task_files:
+                cline_history_indices[cline_src] = load_task_history_index(roots)
+                source_files.extend((cline_src, p) for p in task_files)
+                print(f"Found {len(task_files)} {CLINE_ORIGINATORS[cline_src]} task files")
+            elif args.source_type == cline_src:
+                parser.error(f"{CLINE_ORIGINATORS[cline_src]} tasks not found under: {roots}")
 
     if not source_files and not database_sources:
         _logger.error("no conversation source files found")
@@ -909,8 +986,12 @@ def main():
 
     for source_name, fpath in database_sources:
         try:
-            datasets = (process_opencode_database(fpath) if source_name == "opencode" else
-                        [process_antigravity_database(fpath, metadata=antigravity_metadata)])
+            if source_name == "opencode":
+                datasets = process_opencode_database(fpath)
+            elif source_name == "cursor":
+                datasets = process_cursor_database(fpath)
+            else:
+                datasets = [process_antigravity_database(fpath, metadata=antigravity_metadata)]
             p, s, t, tc = import_database_sessions(
                 conn, datasets, incremental=args.incremental, project=args.project, session=args.session,
             )
@@ -948,6 +1029,16 @@ def main():
                 data = process_codex_file(
                     fpath,
                     thread_metadata=codex_metadata,
+                )
+            elif source_name == "gemini":
+                data = process_gemini_file(fpath)
+            elif source_name == "copilot":
+                data = process_copilot_file(fpath)
+            elif source_name in {"cline", "roo", "kilo"}:
+                data = process_cline_file(
+                    source_name,
+                    fpath,
+                    history_index=cline_history_indices.get(source_name),
                 )
             else:
                 data = process_file(fpath)
@@ -1045,12 +1136,24 @@ def main():
     _logger.info(f"DONE trigger={args.trigger} {summary}")
     print(f"\nDone!")
     print(f"  Processed: {processed} sessions ({skipped} skipped, {errors} errors)")
-    print(
-        f"  Sources: Claude Code {processed_by_source['claude']}, "
-        f"Codex {processed_by_source['codex']}"
-        f", Antigravity {processed_by_source['antigravity']}"
-        f", OpenCode {processed_by_source['opencode']}"
+    source_labels = {
+        "claude": "Claude Code",
+        "codex": "Codex",
+        "antigravity": "Antigravity",
+        "opencode": "OpenCode",
+        "gemini": "Gemini CLI",
+        "cursor": "Cursor",
+        "copilot": "GitHub Copilot",
+        "cline": "Cline",
+        "roo": "Roo Code",
+        "kilo": "Kilo Code",
+    }
+    counts_str = ", ".join(
+        f"{source_labels[s]} {processed_by_source[s]}"
+        for s in SOURCES
+        if processed_by_source[s] or s in {"claude", "codex", "antigravity", "opencode"}
     )
+    print(f"  Sources: {counts_str}")
     print(f"  Turns: {total_turns}")
     print(f"  Tool calls: {total_tools}")
     print(f"  Database: {args.db} ({db_size:,} bytes / {db_size/1024/1024:.1f} MB)")

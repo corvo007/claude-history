@@ -12,6 +12,12 @@ const store = useHistoryStore()
       <option value="codex">Codex</option>
       <option value="antigravity">Antigravity</option>
       <option value="opencode">OpenCode</option>
+      <option value="gemini">Gemini CLI</option>
+      <option value="cursor">Cursor</option>
+      <option value="copilot">GitHub Copilot</option>
+      <option value="cline">Cline</option>
+      <option value="roo">Roo Code</option>
+      <option value="kilo">Kilo Code</option>
     </select>
     <select v-model="store.filterProject">
       <option value="">All projects</option>

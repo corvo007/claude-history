@@ -53,7 +53,8 @@ DB_PATH = os.environ.get(
 mcp = FastMCP(
     "claude-history",
     instructions=(
-        "Search and read the user's past Claude Code, Codex, Antigravity and OpenCode conversations. "
+        "Search and read the user's past AI coding agent conversations "
+        "(Claude Code, Codex, Antigravity, OpenCode, Gemini CLI, Cursor, GitHub Copilot, Cline, Roo Code, Kilo Code). "
         "Use 'search' to find relevant past discussions by topic. "
         "Use 'read' to read the full conversation of a specific session. "
         "Use 'list_sessions' to browse available sessions.\n\n"
@@ -67,7 +68,7 @@ mcp = FastMCP(
         "search for why it was done that way\n\n"
         "SEARCH TIPS:\n"
         "- Try 2-3 query variants (Chinese + English, different angles) for better recall\n"
-        "- Leave 'source' empty to search all agents, or use 'claude', 'codex', 'antigravity' or 'opencode'\n"
+        "- Leave 'source' empty to search all agents, or use 'claude', 'codex', 'antigravity', 'opencode', 'gemini', 'cursor', 'copilot', 'cline', 'roo', or 'kilo'\n"
         "- Use 'project' filter to narrow results when the topic is project-specific\n"
         "- After finding a relevant result, use 'read' to get the full conversation context"
     ),
@@ -117,7 +118,7 @@ def search(
         mode: "hybrid" (semantic + keyword, default), "fts" (keyword only, fast), or "dense" (semantic only)
         limit: Max results (default 10)
         project: Filter by project name substring
-        source: Optional source filter: "claude"/"cc", "codex", "antigravity"/"agy", or "opencode"
+        source: Optional source filter: "claude"/"cc", "codex", "antigravity"/"agy", "opencode", "gemini", "cursor", "copilot", "cline", "roo", or "kilo"
     """
     # No waiting for the startup indexer: a run takes 30-90 s, so waiting only added a fixed delay
     # to every search in that window. Search what is committed; the indexer commits as it goes.
@@ -318,7 +319,7 @@ def list_sessions(
 
     Args:
         project: Filter by project name substring
-        source: Optional source filter: "claude"/"cc", "codex", "antigravity"/"agy", or "opencode"
+        source: Optional source filter: "claude"/"cc", "codex", "antigravity"/"agy", "opencode", "gemini", "cursor", "copilot", "cline", "roo", or "kilo"
         limit: Max sessions to list (default 20)
     """
     conn = _get_conn()

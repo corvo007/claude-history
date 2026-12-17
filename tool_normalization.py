@@ -27,12 +27,47 @@ _COMMAND_NAMES = {
     "exec_command",
     "shell_command",
     "shell",
+    "run_shell_command",
+    "run_terminal_cmd",
+    "execute_command",
+    "copilot_runinterminal",
 }
 _CODE_EXEC_NAMES = {"exec", "js", "execute"}
-_FILE_READ_NAMES = {"read", "read_file", "view_file"}
-_FILE_CHANGE_NAMES = {"edit", "write", "apply_patch", "edit_file", "write_file"}
-_CODE_SEARCH_NAMES = {"grep", "glob"}
-_WEB_SEARCH_NAMES = {"websearch", "web_search"}
+_FILE_READ_NAMES = {
+    "read",
+    "read_file",
+    "view_file",
+    "read_many_files",
+    "copilot_readfile",
+}
+_FILE_CHANGE_NAMES = {
+    "edit",
+    "write",
+    "apply_patch",
+    "edit_file",
+    "write_file",
+    "replace",
+    "search_replace",
+    "replace_in_file",
+    "write_to_file",
+    "apply_diff",
+    "copilot_replacestring",
+    "copilot_insertfile",
+}
+_CODE_SEARCH_NAMES = {
+    "grep",
+    "glob",
+    "grep_search",
+    "search_files",
+    "codebase_search",
+    "file_search",
+    "list_dir",
+    "list_directory",
+    "list_files",
+    "copilot_findfiles",
+    "copilot_findtextinfiles",
+}
+_WEB_SEARCH_NAMES = {"websearch", "web_search", "google_web_search"}
 _WEB_FETCH_NAMES = {"webfetch", "web_fetch"}
 _PLAN_NAMES = {
     "manage_task",
@@ -52,6 +87,7 @@ _AGENT_SPAWN_NAMES = {
     "subagent", "invoke_subagent", "browser_subagent",
     "agent",
     "task",
+    "new_task",
     "spawn_agent",
     "create_thread",
 }
@@ -87,7 +123,13 @@ _IMAGE_NAMES = {
     "imagegen",
     "view_image",
 }
-_USER_INPUT_NAMES = {"askuserquestion", "request_user_input", "question", "ask_question"}
+_USER_INPUT_NAMES = {
+    "askuserquestion",
+    "request_user_input",
+    "question",
+    "ask_question",
+    "ask_followup_question",
+}
 _PROCESS_INPUT_NAMES = {"write_stdin", "send_input"}
 _PROCESS_WAIT_NAMES = {"wait"}
 _CODE_INTELLIGENCE_NAMES = {"lsp"}
@@ -518,6 +560,11 @@ def normalize_tool_call(
     arguments = decode_arguments(raw_arguments)
     if source == "opencode" and isinstance(arguments, dict) and "filePath" in arguments:
         arguments = {**arguments, "file_path": arguments["filePath"]}
+    if source == "cursor" and isinstance(arguments, dict):
+        if "target_file" in arguments:
+            arguments = {**arguments, "file_path": arguments["target_file"]}
+        elif "relative_workspace_path" in arguments:
+            arguments = {**arguments, "path": arguments["relative_workspace_path"]}
     if source == "antigravity" and isinstance(arguments, dict):
         # These names come from the native tool schemas. Keep only parameters
         # used by the shared summary functions; never copy Content/Replacement.

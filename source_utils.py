@@ -18,14 +18,42 @@ import tempfile
 from urllib.parse import unquote, urlparse
 
 
-SOURCES = ("claude", "codex", "antigravity", "opencode")
-SOURCE_ALIASES = {"cc": "claude", "claude_code": "claude", "agy": "antigravity"}
+SOURCES = (
+    "claude",
+    "codex",
+    "antigravity",
+    "opencode",
+    "gemini",
+    "cursor",
+    "copilot",
+    "cline",
+    "roo",
+    "kilo",
+)
+SOURCE_ALIASES = {
+    "cc": "claude",
+    "claude_code": "claude",
+    "claude-code": "claude",
+    "agy": "antigravity",
+    "gemini-cli": "gemini",
+    "gemini_cli": "gemini",
+    "github-copilot": "copilot",
+    "github_copilot": "copilot",
+    "vscode-copilot": "copilot",
+    "roo-code": "roo",
+    "roo_code": "roo",
+    "roocode": "roo",
+    "kilo-code": "kilo",
+    "kilo_code": "kilo",
+    "kilocode": "kilo",
+}
 
 
 def normalize_source(source: str) -> str:
     source = SOURCE_ALIASES.get(source.lower(), source.lower())
     if source not in SOURCES:
-        raise ValueError("source must be 'claude'/'cc', 'codex', 'antigravity'/'agy', or 'opencode'")
+        allowed = ", ".join(f"'{s}'" for s in SOURCES)
+        raise ValueError(f"source must be one of {allowed}")
     return source
 
 
